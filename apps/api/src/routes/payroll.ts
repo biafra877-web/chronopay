@@ -33,29 +33,6 @@ const WithdrawSchema = z.object({
   requestedNetStroops: z.string().regex(/^\d+$/).optional(),
 });
 
-function toAccrualJson(stream: StreamRow, nowSec: number) {
-  const snap = calculateAccrual(
-    {
-      ratePerSecond: BigInt(stream.rate_per_second),
-      startTime: stream.start_time,
-      endTime: stream.end_time,
-      withholdingBps: stream.withholding_bps,
-      ewaCapBps: stream.ewa_cap_bps,
-      totalAllocation: BigInt(stream.total_allocation),
-      netWithdrawn: BigInt(stream.net_withdrawn),
-    },
-    nowSec,
-  );
-  return {
-    elapsedSecs: snap.elapsed_secs ?? snap.elapsedSecs,
-    grossAccrued: snap.grossAccrued.toString(),
-    taxAccrued: snap.taxAccrued.toString(),
-    netAccrued: snap.netAccrued.toString(),
-    unlockedNet: snap.unlockedNet.toString(),
-    withdrawableNet: snap.withdrawableNet.toString(),
-  } as Record<string, unknown>;
-}
-
 function serializeAccrual(stream: StreamRow, nowSec: number) {
   const snap = calculateAccrual(
     {
@@ -85,7 +62,6 @@ export function registerPayrollRoutes(
   indexer: SorobanIndexer,
   config: AppConfig,
 ): void {
-  void toAccrualJson;
 
   app.get("/api/health", async () => ({
     status: "ok",
