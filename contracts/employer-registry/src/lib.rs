@@ -1,0 +1,175 @@
+#![no_std]
+
+mod errors;
+mod events;
+mod types;
+
+#[cfg(test)]
+mod test;
+
+pub use errors::EmployerError;
+pub use types::{DataKey, Employer};
+
+use soroban_sdk::{contract, contractimpl, Address, Env, String};
+
+const INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280;
+const INSTANCE_BUMP_AMOUNT: u32 = 518_400;
+const PERSISTENT_LIFETIME_THRESHOLD: u32 = 518_400;
+const PERSISTENT_BUMP_AMOUNT: u32 = 3_110_400;
+
+#[contract]
+pub struct EmployerRegistryContract;
+
+#[contractimpl]
+impl EmployerRegistryContract {
+    pub fn initialize(env: Env, admin: Address) -> Result<(), EmployerError> {
+        if env.storage().instance().has(&DataKey::Admin) {
+            return Err(EmployerError::AlreadyInitialized);
+        }
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::NextId, &1u64);
+        extend_instance(&env);
+        Ok(())
+    }
+
+    pub fn register_employer(
+        env: Env,
+        owner: Address,
+        name: String,
+        jurisdiction: String,
+        metadata_uri: String,
+    ) -> Result<u64, EmployerError> {
+        ensure_initialized(&env)?;
+        owner.require_auth();
+
+        let id: u64 = env.storage().instance().get(&DataKey::NextId).unwrap_or(1);
+        let now = env.ledger().timestamp();
+
+        let employer = Employer {
+            id,
+            owner: owner.clone(),
+            name: name.clone(),
+            jurisdiction: jurisdiction.clone(),
+            metadata_uri,
+            active: true,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let key = DataKey::Employer(id);
+        env.storage().persistent().set(&key, &employer);
+        extend_persistent(&env, &key);
+
+        env.storage().instance().set(&DataKey::NextId, &(id + 1));
+        extend_instance(&env);
+
+        events::emit_employer_registered(&env, id, &owner, &name, &jurisdiction);
+        Ok(id)
+    }
+
+    pub fn update_employer(
+        env: Env,
+        employer_id: u64,
+        name: String,
+        jurisdiction: String,
+        metadata_uri: String,
+    ) -> Result<(), EmployerError> {
+        ensure_initialized(&env)?;
+        let key = DataKey::Employer(employer_id);
+        let mut emp: Employer = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EmployerError::EmployerNotFound)?;
+
+        emp.owner.require_auth();
+        emp.name = name.clone();
+        emp.jurisdiction = jurisdiction.clone();
+        emp.metadata_uri = metadata_uri;
+        emp.updated_at = env.ledger().timestamp();
+
+        env.storage().persistent().set(&key, &emp);
+        extend_persistent(&env, &key);
+        extend_instance(&env);
+
+        events::emit_employer_updated(&env, employer_id, &name, &jurisdiction);
+        Ok(())
+    }
+
+    pub fn set_employer_status(
+        env: Env,
+        caller: Address,
+        employer_id: u64,
+        active: bool,
+    ) -> Result<(), EmployerError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EmployerError::NotInitialized)?;
+
+        let key = DataKey::Employer(employer_id);
+        let mut emp: Employer = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EmployerError::EmployerNotFound)?;
+
+        if caller != emp.owner && caller != admin {
+            return Err(EmployerError::Unauthorized);
+        }
+        caller.require_auth();
+
+        emp.active = active;
+        emp.updated_at = env.ledger().timestamp();
+
+        env.storage().persistent().set(&key, &emp);
+        extend_persistent(&env, &key);
+        extend_instance(&env);
+
+        events::emit_employer_status(&env, employer_id, active);
+        Ok(())
+    }
+
+    pub fn get_employer(env: Env, employer_id: u64) -> Result<Employer, EmployerError> {
+        let key = DataKey::Employer(employer_id);
+        env.storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EmployerError::EmployerNotFound)
+    }
+
+    pub fn is_active(env: Env, employer_id: u64) -> bool {
+        let key = DataKey::Employer(employer_id);
+        env.storage()
+            .persistent()
+            .get::<_, Employer>(&key)
+            .map(|e| e.active)
+            .unwrap_or(false)
+    }
+
+    pub fn employer_count(env: Env) -> u64 {
+        let next_id: u64 = env.storage().instance().get(&DataKey::NextId).unwrap_or(1);
+        next_id.saturating_sub(1)
+    }
+}
+
+fn ensure_initialized(env: &Env) -> Result<(), EmployerError> {
+    if !env.storage().instance().has(&DataKey::Admin) {
+        return Err(EmployerError::NotInitialized);
+    }
+    Ok(())
+}
+
+fn extend_instance(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+}
+
+fn extend_persistent(env: &Env, key: &DataKey) {
+    env.storage()
+        .persistent()
+        .extend_ttl(key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+}
