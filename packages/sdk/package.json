@@ -1,0 +1,30 @@
+{
+  "name": "@chronopay/sdk",
+  "version": "0.1.0",
+  "description": "ChronoPay earned wage access math, compliance exporters, and Soroban transaction builders",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./soroban": {
+      "types": "./dist/soroban.d.ts",
+      "import": "./dist/soroban.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "^17.4.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}
