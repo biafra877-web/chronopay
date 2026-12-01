@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { Building2, Clock, FileSpreadsheet, Layers, Wallet } from "lucide-react";
+import { ActivityLog } from "./components/ActivityLog.tsx";
+import { ComplianceView } from "./components/ComplianceView.tsx";
+import { EmployeePortal } from "./components/EmployeePortal.tsx";
+import { EmployerTreasury } from "./components/EmployerTreasury.tsx";
 import {
   api,
   type ChainEvent,
@@ -60,12 +64,6 @@ export default function App() {
     { id: "compliance", label: "Reconciliation & Compliance", icon: FileSpreadsheet },
     { id: "activity", label: "On-Chain Activity", icon: Layers },
   ];
-
-  void employers;
-  void streams;
-  void withdrawals;
-  void reconciliations;
-  void events;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -128,9 +126,27 @@ export default function App() {
             API connection notice: {error}
           </div>
         )}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-6 text-sm text-slate-300">
-          View: <strong className="text-white">{tab}</strong>
-        </div>
+
+        {tab === "employee" && (
+          <EmployeePortal streams={streams} onWithdrawn={refreshAll} />
+        )}
+
+        {tab === "employer" && (
+          <EmployerTreasury
+            stats={stats}
+            employers={employers}
+            streams={streams}
+            onChanged={refreshAll}
+          />
+        )}
+
+        {tab === "compliance" && (
+          <ComplianceView reconciliations={reconciliations} />
+        )}
+
+        {tab === "activity" && (
+          <ActivityLog withdrawals={withdrawals} events={events} />
+        )}
       </main>
     </div>
   );
