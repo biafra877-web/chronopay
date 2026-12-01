@@ -1,0 +1,154 @@
+export interface Employer {
+  id: number;
+  owner: string;
+  name: string;
+  jurisdiction: string;
+  deposited: string;
+  reserved: string;
+  tax_withheld: string;
+  active: number;
+}
+
+export interface StreamAccrual {
+  elapsedSecs: number;
+  grossAccrued: string;
+  taxAccrued: string;
+  netAccrued: string;
+  unlockedNet: string;
+  withdrawableNet: string;
+}
+
+export interface PayrollStream {
+  id: number;
+  employer_id: number;
+  employer_address: string;
+  employee_name: string;
+  employee_country: string;
+  employee_address: string;
+  rate_per_second: string;
+  start_time: number;
+  end_time: number;
+  withholding_bps: number;
+  ewa_cap_bps: number;
+  total_allocation: string;
+  net_withdrawn: string;
+  tax_accounted: string;
+  status: "Active" | "Reconciled" | "Cancelled";
+  accrual: StreamAccrual;
+}
+
+export interface Withdrawal {
+  id: number;
+  stream_id: number;
+  employee_address: string;
+  requested_net: string;
+  payout: string;
+  fee: string;
+  tx_hash: string;
+  mode: string;
+  created_at: number;
+}
+
+export interface Reconciliation {
+  id: number;
+  stream_id: number;
+  employee_address: string;
+  final_net_paid: string;
+  tax_withheld: string;
+  status: string;
+  created_at: number;
+}
+
+export interface ChainEvent {
+  id: number;
+  ledger: number;
+  contract_id: string;
+  event_type: string;
+  payload_json: string;
+  created_at: number;
+}
+
+export interface DashboardStats {
+  activeStreams: number;
+  totalStreams: number;
+  withdrawalCount: number;
+  totalDepositedStroops: string;
+  totalReservedStroops: string;
+  totalSurplusStroops: string;
+  totalWithdrawnStroops: string;
+  totalAvailableNowStroops: string;
+  totalTaxWithheldStroops: string;
+  networkPassphrase: string;
+  indexer: {
+    mode: "soroban-rpc" | "sandbox";
+    running: boolean;
+    lastLedger: number;
+    treasuryContractId: string;
+  };
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      "content-type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: res.statusText }));
+    throw new Error(err.error ? JSON.stringify(err.error) : res.statusText);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getStats: () => requestJson<DashboardStats>("/api/stats"),
+  getEmployers: () => requestJson<{ employers: Employer[] }>("/api/employers"),
+  fundEmployer: (id: number, amountStroops: string) =>
+    requestJson<{ employer: Employer }>(`/api/employers/${id}/fund`, {
+      method: "POST",
+      body: JSON.stringify({ amountStroops }),
+    }),
+  getStreams: () => requestJson<{ streams: PayrollStream[] }>("/api/streams"),
+  createStream: (payload: {
+    employerId: number;
+    employeeName: string;
+    employeeCountry: string;
+    employeeAddress: string;
+    monthlyUsdc: number;
+    periodDays: number;
+    withholdingBps: number;
+    ewaCapBps: number;
+  }) =>
+    requestJson<{ stream: PayrollStream }>("/api/streams", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  withdrawEarned: (streamId: number, requestedNetStroops?: string) =>
+    requestJson<{ withdrawal: Withdrawal; stream: PayrollStream }>(
+      `/api/streams/${streamId}/withdraw`,
+      {
+        method: "POST",
+        body: JSON.stringify(requestedNetStroops ? { requestedNetStroops } : {}),
+      },
+    ),
+  reconcileStream: (streamId: number, forceEnd = false) =>
+    requestJson<{ stream: PayrollStream }>(`/api/streams/${streamId}/reconcile`, {
+      method: "POST",
+      body: JSON.stringify({ forceEnd }),
+    }),
+  cancelStream: (streamId: number) =>
+    requestJson<{ stream: PayrollStream }>(`/api/streams/${streamId}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  getComplianceJson: () =>
+    requestJson<{ summary: Record<string, unknown>; records: unknown[] }>(
+      "/api/compliance/export?format=json",
+    ),
+  getWithdrawals: () => requestJson<{ withdrawals: Withdrawal[] }>("/api/withdrawals"),
+  getReconciliations: () =>
+    requestJson<{ reconciliations: Reconciliation[] }>("/api/reconciliations"),
+  getEvents: () => requestJson<{ events: ChainEvent[] }>("/api/events"),
+};
