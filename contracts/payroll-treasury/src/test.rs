@@ -45,7 +45,7 @@ fn setup() -> Harness<'static> {
     let cid = env.register(PayrollTreasuryContract, ());
     let client = PayrollTreasuryContractClient::new(&env, &cid);
     // 0% protocol fee in test for exact integer verification
-    client.initialize(&admin, &token_addr, &fee_collector, &0);
+    client.initialize(&admin, &token_addr, &fee_collector, &0, &None);
 
     Harness {
         env,
@@ -119,10 +119,21 @@ fn test_continuous_accrual_ewa_cap_solvency_and_reconciliation() {
     assert_eq!(treasury.tax_withheld, 200_000);
     assert_eq!(treasury.deposited, 9_200_000);
 
-    // Surplus withdrawal now succeeds
+    // Solvency guard: cannot withdraw tax_withheld (200_000) as surplus
+    assert!(h.client.try_withdraw_surplus(&h.employer, &9_000_001).is_err());
+
+    // Surplus withdrawal of free balance (9_000_000) now succeeds
     h.client.withdraw_surplus(&h.employer, &9_000_000);
     assert_eq!(h.client.get_treasury(&h.employer).deposited, 200_000);
     assert_eq!(h.token.balance(&h.fee_collector), 0);
+
+    // Remit withheld taxes to tax authority
+    let tax_authority = Address::generate(&h.env);
+    h.client.remit_tax(&h.employer, &tax_authority, &200_000);
+    assert_eq!(h.token.balance(&tax_authority), 200_000);
+    let final_treasury = h.client.get_treasury(&h.employer);
+    assert_eq!(final_treasury.deposited, 0);
+    assert_eq!(final_treasury.tax_withheld, 0);
 }
 
 #[test]
@@ -155,4 +166,74 @@ fn test_mid_period_cancel_stream_settles_pro_rata_and_frees_surplus() {
     let treasury = h.client.get_treasury(&h.employer);
     assert_eq!(treasury.reserved, 0);
     assert_eq!(treasury.tax_withheld, 25_000);
+}
+
+#[soroban_sdk::contract]
+pub struct MockRegistry;
+
+#[soroban_sdk::contractimpl]
+impl MockRegistry {
+    pub fn is_owner_active(env: Env, owner: Address) -> bool {
+        env.storage().instance().get(&owner).unwrap_or(false)
+    }
+    pub fn set_active(env: Env, owner: Address, active: bool) {
+        env.storage().instance().set(&owner, &active);
+    }
+}
+
+#[test]
+fn test_linked_employer_registry_pause_and_update_config() {
+    use soroban_sdk::String as SorobanString;
+
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let employer = Address::generate(&env);
+    let employee = Address::generate(&env);
+    let fee_collector = Address::generate(&env);
+    let new_fee_collector = Address::generate(&env);
+
+    let (token, asset_admin, token_addr) = create_token(&env, &token_admin);
+    asset_admin.mint(&employer, &10_000_000);
+
+    let reg_id = env.register(MockRegistry, ());
+    let reg_client = MockRegistryClient::new(&env, &reg_id);
+
+    let cid = env.register(PayrollTreasuryContract, ());
+    let client = PayrollTreasuryContractClient::new(&env, &cid);
+    client.initialize(&admin, &token_addr, &fee_collector, &50, &Some(reg_id.clone()));
+
+    // Unregistered / inactive employer cannot fund
+    assert!(client.try_fund_treasury(&employer, &1_000_000).is_err());
+
+    // Activate employer in registry
+    reg_client.set_active(&employer, &true);
+    client.fund_treasury(&employer, &1_000_000);
+
+    let start = 1_700_000_000u64;
+    let end = start + 1_000;
+    let sid = client.create_stream(&employer, &employee, &100, &start, &end, &1_000, &8_000);
+
+    // Deactivate employer -> cannot create new streams
+    reg_client.set_active(&employer, &false);
+    assert!(client
+        .try_create_stream(&employer, &employee, &100, &start, &end, &1_000, &8_000)
+        .is_err());
+
+    // Pause blocks withdraw_earned & fund_treasury, but cancel_stream still works
+    client.set_paused(&true);
+    env.ledger().with_mut(|l| l.timestamp = start + 500);
+    assert!(client.try_withdraw_earned(&sid, &0).is_err());
+    client.cancel_stream(&sid);
+    assert_eq!(token.balance(&employee), 45_000);
+
+    // Unpause & update_config
+    client.set_paused(&false);
+    let updated = client.update_config(&new_fee_collector, &100, &None);
+    assert_eq!(updated.fee_bps, 100);
+    assert_eq!(updated.fee_collector, new_fee_collector);
+    let _ = SorobanString::from_str(&env, "ok");
 }

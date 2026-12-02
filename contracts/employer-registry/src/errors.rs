@@ -8,4 +8,5 @@ pub enum EmployerError {
     NotInitialized = 2,
     EmployerNotFound = 3,
     Unauthorized = 4,
+    AlreadyRegistered = 5,
 }

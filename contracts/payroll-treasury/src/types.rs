@@ -16,6 +16,8 @@ pub struct Config {
     pub token: Address,
     pub fee_collector: Address,
     pub fee_bps: u32,
+    pub employer_registry: Option<Address>,
+    pub paused: bool,
 }
 
 #[contracttype]

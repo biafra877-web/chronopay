@@ -64,6 +64,29 @@ pub struct StreamCancelled {
     pub released_surplus: i128,
 }
 
+#[contractevent(topics = ["pay", "tax"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaxRemitted {
+    #[topic]
+    pub employer: Address,
+    pub recipient: Address,
+    pub amount: i128,
+    pub remaining_tax_withheld: i128,
+}
+
+#[contractevent(topics = ["pay", "config"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigUpdated {
+    pub fee_collector: Address,
+    pub fee_bps: u32,
+}
+
+#[contractevent(topics = ["pay", "pause"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauseChanged {
+    pub paused: bool,
+}
+
 pub fn emit_treasury_funded(env: &Env, employer: &Address, amount: i128, new_deposited: i128) {
     TreasuryFunded {
         employer: employer.clone(),
@@ -161,4 +184,32 @@ pub fn emit_stream_cancelled(
         released_surplus,
     }
     .publish(env);
+}
+
+pub fn emit_tax_remitted(
+    env: &Env,
+    employer: &Address,
+    recipient: &Address,
+    amount: i128,
+    remaining_tax_withheld: i128,
+) {
+    TaxRemitted {
+        employer: employer.clone(),
+        recipient: recipient.clone(),
+        amount,
+        remaining_tax_withheld,
+    }
+    .publish(env);
+}
+
+pub fn emit_config_updated(env: &Env, fee_collector: &Address, fee_bps: u32) {
+    ConfigUpdated {
+        fee_collector: fee_collector.clone(),
+        fee_bps,
+    }
+    .publish(env);
+}
+
+pub fn emit_pause_changed(env: &Env, paused: bool) {
+    PauseChanged { paused }.publish(env);
 }

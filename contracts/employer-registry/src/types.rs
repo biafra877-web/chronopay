@@ -19,4 +19,5 @@ pub enum DataKey {
     Admin,
     NextId,
     Employer(u64),
+    OwnerToId(Address),
 }

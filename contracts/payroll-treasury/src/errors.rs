@@ -16,4 +16,8 @@ pub enum PayrollError {
     PeriodNotEnded = 10,
     ExceedsWithdrawable = 11,
     NothingToWithdraw = 12,
+    Unauthorized = 13,
+    ContractPaused = 14,
+    EmployerNotActive = 15,
+    InsufficientTaxWithheld = 16,
 }

@@ -56,6 +56,24 @@ fn test_double_init_and_status_auth() {
     assert!(client.try_set_employer_status(&stranger, &id, &false).is_err());
     client.set_employer_status(&admin, &id, &false);
     assert!(!client.is_active(&id));
+    assert!(!client.is_owner_active(&owner));
     client.set_employer_status(&owner, &id, &true);
     assert!(client.is_active(&id));
+    assert!(client.is_owner_active(&owner));
+
+    let fetched = client.get_employer_by_owner(&owner);
+    assert_eq!(fetched.id, id);
+
+    // Duplicate owner registration must fail
+    assert!(client
+        .try_register_employer(
+            &owner,
+            &String::from_str(&env, "Dup"),
+            &String::from_str(&env, "US"),
+            &String::from_str(&env, "https://dup.example"),
+        )
+        .is_err());
+
+    // Unregistered owner is not active
+    assert!(!client.is_owner_active(&stranger));
 }

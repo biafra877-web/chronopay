@@ -14,7 +14,7 @@ pub use types::{
     AccrualSnapshot, Config, DataKey, EmployerTreasury, Stream, StreamStatus,
 };
 
-use soroban_sdk::{contract, contractimpl, token, Address, Env};
+use soroban_sdk::{contract, contractimpl, token, Address, Env, IntoVal, Symbol};
 
 const MAX_PROTOCOL_FEE_BPS: u32 = 500; // 5.00%
 const MAX_BPS: u32 = 10_000;
@@ -34,6 +34,7 @@ impl PayrollTreasuryContract {
         token: Address,
         fee_collector: Address,
         fee_bps: u32,
+        employer_registry: Option<Address>,
     ) -> Result<(), PayrollError> {
         if env.storage().instance().has(&DataKey::Config) {
             return Err(PayrollError::AlreadyInitialized);
@@ -48,10 +49,46 @@ impl PayrollTreasuryContract {
             token,
             fee_collector,
             fee_bps,
+            employer_registry,
+            paused: false,
         };
         env.storage().instance().set(&DataKey::Config, &config);
         env.storage().instance().set(&DataKey::NextStreamId, &1u64);
         extend_instance(&env);
+        Ok(())
+    }
+
+    pub fn update_config(
+        env: Env,
+        fee_collector: Address,
+        fee_bps: u32,
+        employer_registry: Option<Address>,
+    ) -> Result<Config, PayrollError> {
+        let mut config = read_config(&env)?;
+        config.admin.require_auth();
+        if fee_bps > MAX_PROTOCOL_FEE_BPS {
+            return Err(PayrollError::InvalidFeeBps);
+        }
+
+        config.fee_collector = fee_collector.clone();
+        config.fee_bps = fee_bps;
+        config.employer_registry = employer_registry;
+        env.storage().instance().set(&DataKey::Config, &config);
+        extend_instance(&env);
+
+        events::emit_config_updated(&env, &fee_collector, fee_bps);
+        Ok(config)
+    }
+
+    pub fn set_paused(env: Env, paused: bool) -> Result<(), PayrollError> {
+        let mut config = read_config(&env)?;
+        config.admin.require_auth();
+
+        config.paused = paused;
+        env.storage().instance().set(&DataKey::Config, &config);
+        extend_instance(&env);
+
+        events::emit_pause_changed(&env, paused);
         Ok(())
     }
 
@@ -61,6 +98,8 @@ impl PayrollTreasuryContract {
         amount: i128,
     ) -> Result<EmployerTreasury, PayrollError> {
         let config = read_config(&env)?;
+        ensure_not_paused(&config)?;
+        ensure_employer_active(&env, &config, &employer)?;
         if amount <= 0 {
             return Err(PayrollError::InvalidAmount);
         }
@@ -97,7 +136,7 @@ impl PayrollTreasuryContract {
 
         let key = DataKey::Treasury(employer.clone());
         let mut treasury = read_treasury(&env, &key);
-        let free = treasury.deposited - treasury.reserved;
+        let free = free_surplus(&treasury);
         if amount > free {
             return Err(PayrollError::InsufficientSurplus);
         }
@@ -114,6 +153,37 @@ impl PayrollTreasuryContract {
         Ok(treasury)
     }
 
+    pub fn remit_tax(
+        env: Env,
+        employer: Address,
+        recipient: Address,
+        amount: i128,
+    ) -> Result<EmployerTreasury, PayrollError> {
+        let config = read_config(&env)?;
+        if amount <= 0 {
+            return Err(PayrollError::InvalidAmount);
+        }
+        employer.require_auth();
+
+        let key = DataKey::Treasury(employer.clone());
+        let mut treasury = read_treasury(&env, &key);
+        if amount > treasury.tax_withheld {
+            return Err(PayrollError::InsufficientTaxWithheld);
+        }
+
+        let token_client = token::Client::new(&env, &config.token);
+        token_client.transfer(&env.current_contract_address(), &recipient, &amount);
+
+        treasury.deposited -= amount;
+        treasury.tax_withheld -= amount;
+        env.storage().persistent().set(&key, &treasury);
+        extend_persistent(&env, &key);
+        extend_instance(&env);
+
+        events::emit_tax_remitted(&env, &employer, &recipient, amount, treasury.tax_withheld);
+        Ok(treasury)
+    }
+
     pub fn create_stream(
         env: Env,
         employer: Address,
@@ -124,7 +194,9 @@ impl PayrollTreasuryContract {
         withholding_bps: u32,
         ewa_cap_bps: u32,
     ) -> Result<u64, PayrollError> {
-        let _config = read_config(&env)?;
+        let config = read_config(&env)?;
+        ensure_not_paused(&config)?;
+        ensure_employer_active(&env, &config, &employer)?;
         employer.require_auth();
 
         if rate_per_second <= 0 || end_time <= start_time {
@@ -141,7 +213,7 @@ impl PayrollTreasuryContract {
 
         let t_key = DataKey::Treasury(employer.clone());
         let mut treasury = read_treasury(&env, &t_key);
-        let free = treasury.deposited - treasury.reserved;
+        let free = free_surplus(&treasury);
         if total_allocation > free {
             return Err(PayrollError::InsufficientSurplus);
         }
@@ -204,6 +276,7 @@ impl PayrollTreasuryContract {
         requested_net: i128,
     ) -> Result<i128, PayrollError> {
         let config = read_config(&env)?;
+        ensure_not_paused(&config)?;
         let s_key = DataKey::Stream(stream_id);
         let mut stream: Stream = env
             .storage()
@@ -413,6 +486,35 @@ fn read_config(env: &Env) -> Result<Config, PayrollError> {
         .instance()
         .get(&DataKey::Config)
         .ok_or(PayrollError::NotInitialized)
+}
+
+fn free_surplus(treasury: &EmployerTreasury) -> i128 {
+    treasury.deposited - treasury.reserved - treasury.tax_withheld
+}
+
+fn ensure_not_paused(config: &Config) -> Result<(), PayrollError> {
+    if config.paused {
+        return Err(PayrollError::ContractPaused);
+    }
+    Ok(())
+}
+
+fn ensure_employer_active(
+    env: &Env,
+    config: &Config,
+    employer: &Address,
+) -> Result<(), PayrollError> {
+    if let Some(ref registry) = config.employer_registry {
+        let active = env.invoke_contract::<bool>(
+            registry,
+            &Symbol::new(env, "is_owner_active"),
+            (employer.clone(),).into_val(env),
+        );
+        if !active {
+            return Err(PayrollError::EmployerNotActive);
+        }
+    }
+    Ok(())
 }
 
 fn read_treasury(env: &Env, key: &DataKey) -> EmployerTreasury {

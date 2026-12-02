@@ -50,7 +50,8 @@ stellar contract invoke \
   --admin "$ADMIN_ADDR" \
   --token "$TOKEN_ID" \
   --fee_collector "$FEE_COLLECTOR" \
-  --fee_bps "$FEE_BPS"
+  --fee_bps "$FEE_BPS" \
+  --employer_registry "$EMPLOYER_REGISTRY_ID"
 
 echo ""
 echo "✅ ChronoPay Testnet Deployment Complete!"

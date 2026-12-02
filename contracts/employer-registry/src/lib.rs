@@ -43,6 +43,11 @@ impl EmployerRegistryContract {
         ensure_initialized(&env)?;
         owner.require_auth();
 
+        let owner_key = DataKey::OwnerToId(owner.clone());
+        if env.storage().persistent().has(&owner_key) {
+            return Err(EmployerError::AlreadyRegistered);
+        }
+
         let id: u64 = env.storage().instance().get(&DataKey::NextId).unwrap_or(1);
         let now = env.ledger().timestamp();
 
@@ -60,6 +65,9 @@ impl EmployerRegistryContract {
         let key = DataKey::Employer(id);
         env.storage().persistent().set(&key, &employer);
         extend_persistent(&env, &key);
+
+        env.storage().persistent().set(&owner_key, &id);
+        extend_persistent(&env, &owner_key);
 
         env.storage().instance().set(&DataKey::NextId, &(id + 1));
         extend_instance(&env);
@@ -140,6 +148,16 @@ impl EmployerRegistryContract {
             .ok_or(EmployerError::EmployerNotFound)
     }
 
+    pub fn get_employer_by_owner(env: Env, owner: Address) -> Result<Employer, EmployerError> {
+        let owner_key = DataKey::OwnerToId(owner);
+        let employer_id: u64 = env
+            .storage()
+            .persistent()
+            .get(&owner_key)
+            .ok_or(EmployerError::EmployerNotFound)?;
+        Self::get_employer(env, employer_id)
+    }
+
     pub fn is_active(env: Env, employer_id: u64) -> bool {
         let key = DataKey::Employer(employer_id);
         env.storage()
@@ -147,6 +165,14 @@ impl EmployerRegistryContract {
             .get::<_, Employer>(&key)
             .map(|e| e.active)
             .unwrap_or(false)
+    }
+
+    pub fn is_owner_active(env: Env, owner: Address) -> bool {
+        let owner_key = DataKey::OwnerToId(owner);
+        let Some(employer_id) = env.storage().persistent().get::<_, u64>(&owner_key) else {
+            return false;
+        };
+        Self::is_active(env, employer_id)
     }
 
     pub fn employer_count(env: Env) -> u64 {
