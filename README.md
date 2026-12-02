@@ -77,7 +77,15 @@ For a stream with `rate_per_second`, `[start_time, end_time]`, `withholding_bps`
 7. `withdrawable_net = max(0, unlocked_net - net_withdrawn)`
 
 ### Solvency Guarantee
-When `create_stream` is called, `total_allocation = rate_per_second * (end_time - start_time)` is immediately locked into `treasury.reserved`. Employers can only `withdraw_surplus` from `deposited - reserved`, guaranteeing 100% of streamed wages are always backed.
+When `create_stream` is called, `total_allocation = rate_per_second * (end_time - start_time)` is immediately locked into `treasury.reserved`. Employers can only `withdraw_surplus` from `deposited - reserved - tax_withheld`, guaranteeing 100% of streamed wages and escrowed tax withholdings are always backed. Withheld taxes are settled via `remit_tax`, and `payroll-treasury` can optionally enforce active registration against `employer-registry` (`update_config` / `set_paused`).
+
+---
+
+## Live vs. Sandbox Mode & Environment
+
+* **Live Soroban Mode:** When `PAYROLL_TREASURY_CONTRACT_ID` is set (loaded automatically from `.env` by `@chronopay/api`), the backend runs the `soroban-rpc` event indexer (projecting `emp:*` and `pay:*` events into SQLite) and the dashboard signs transactions via **Freighter** (`/api/tx/prepare-*` → Freighter → `/api/tx/submit`).
+* **Sandbox Mode:** When `PAYROLL_TREASURY_CONTRACT_ID` is unset (or `SEED_DEMO_DATA=true`), the API seeds local demo streams for offline testing.
+* **Key Env Vars:** `TOKEN_SYMBOL` (`XLM` or `USDC`), `CORS_ORIGIN`, `SEED_DEMO_DATA`, and `AUTH_REQUIRED` (enforces Ed25519 wallet challenge auth via `/api/auth/challenge` + `/api/auth/verify`).
 
 ---
 
