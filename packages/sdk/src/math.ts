@@ -59,7 +59,19 @@ export function calculateAccrual(stream: StreamSpec, nowSec: number): AccrualRes
   };
 }
 
-export function formatUsdc(stroops: string | number | bigint, decimals = 4): string {
+export function formatTokenAmount(
+  stroops: string | number | bigint,
+  symbol = "USDC",
+  decimals = 4,
+): string {
   const n = Number(stroops) / Number(STROOPS_PER_USDC);
-  return `$${n.toFixed(decimals)}`;
+  const upper = symbol.toUpperCase();
+  if (upper === "USDC" || upper === "USD") {
+    return `$${n.toFixed(decimals)}`;
+  }
+  return `${n.toFixed(decimals)} ${upper}`;
+}
+
+export function formatUsdc(stroops: string | number | bigint, decimals = 4): string {
+  return formatTokenAmount(stroops, "USDC", decimals);
 }

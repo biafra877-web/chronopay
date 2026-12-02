@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   calculateAccrual,
+  formatTokenAmount,
   formatUsdc,
   monthlySalaryToRatePerSecond,
 } from "../src/index.js";
@@ -37,9 +38,11 @@ describe("ChronoPay accrual math", () => {
     expect(ended.withdrawableNet).toBe(500_000n);
   });
 
-  it("converts monthly salary to rate per second and formats USDC", () => {
+  it("converts monthly salary to rate per second and formats USDC / XLM", () => {
     const rate = monthlySalaryToRatePerSecond(3000, 30);
     expect(rate).toBeGreaterThan(0n);
     expect(formatUsdc(10_000_000n, 2)).toBe("$1.00");
+    expect(formatTokenAmount(10_000_000n, "USDC", 2)).toBe("$1.00");
+    expect(formatTokenAmount(25_000_000n, "XLM", 2)).toBe("2.50 XLM");
   });
 });
