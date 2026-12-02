@@ -6,14 +6,50 @@ import {
   monthlySalaryToRatePerSecond,
   type ComplianceExportRow,
 } from "@chronopay/sdk";
-import { buildWithdrawEarnedTx, submitSignedTx } from "@chronopay/sdk/soroban";
+import {
+  buildCancelStreamTx,
+  buildCreateStreamTx,
+  buildFundTreasuryTx,
+  buildReconcileStreamTx,
+  buildRegisterEmployerTx,
+  buildRemitTaxTx,
+  buildWithdrawEarnedTx,
+  buildWithdrawSurplusTx,
+  submitSignedTx,
+} from "@chronopay/sdk/soroban";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import {
+  createChallenge,
+  requireWalletAuth,
+  verifyChallenge,
+} from "../auth.js";
 import type { AppConfig } from "../config.js";
-import type { PayrollStore, StreamRow } from "../db.js";
+import type { EmployerRow, PayrollStore, StreamRow } from "../db.js";
 import type { SorobanIndexer } from "../indexer.js";
 
+const AuthChallengeSchema = z.object({
+  address: z.string().min(4),
+});
+
+const AuthVerifySchema = z.object({
+  address: z.string().min(4),
+  nonce: z.string().min(8),
+  signatureBase64: z.string().min(16),
+});
+
+const RegisterEmployerSchema = z.object({
+  owner: z.string().min(4),
+  name: z.string().min(2).max(80),
+  jurisdiction: z.string().min(2).max(20),
+});
+
 const FundSchema = z.object({
+  amountStroops: z.string().regex(/^\d+$/),
+});
+
+const RemitTaxSchema = z.object({
+  recipient: z.string().min(4),
   amountStroops: z.string().regex(/^\d+$/),
 });
 
@@ -32,6 +68,60 @@ const CreateStreamSchema = z.object({
 const WithdrawSchema = z.object({
   requestedNetStroops: z.string().regex(/^\d+$/).optional(),
 });
+
+const PrepareRegisterEmployerSchema = z.object({
+  owner: z.string().min(4),
+  name: z.string().min(2).max(80),
+  jurisdiction: z.string().min(2).max(20),
+  metadataUri: z.string().max(256).default(""),
+});
+
+const PrepareFundSchema = z.object({
+  employer: z.string().min(4),
+  amountStroops: z.string().regex(/^\d+$/),
+});
+
+const PrepareRemitTaxSchema = z.object({
+  employer: z.string().min(4),
+  recipient: z.string().min(4),
+  amountStroops: z.string().regex(/^\d+$/),
+});
+
+const PrepareCreateStreamSchema = z.object({
+  employer: z.string().min(4),
+  employee: z.string().min(4),
+  monthlyUsdc: z.number().positive().max(1_000_000),
+  periodDays: z.number().int().min(1).max(90).default(30),
+  withholdingBps: z.number().int().min(0).max(5000).default(1500),
+  ewaCapBps: z.number().int().min(100).max(10000).default(8000),
+  startOffsetSecs: z.number().int().default(0),
+});
+
+const PrepareWithdrawSchema = z.object({
+  employee: z.string().min(4),
+  streamId: z.number().int().positive(),
+  requestedNetStroops: z.string().regex(/^\d+$/).optional(),
+});
+
+const PrepareReconcileSchema = z.object({
+  caller: z.string().min(4),
+  streamId: z.number().int().positive(),
+});
+
+const PrepareCancelSchema = z.object({
+  employer: z.string().min(4),
+  streamId: z.number().int().positive(),
+});
+
+const SubmitTxSchema = z.object({
+  signedXdr: z.string().min(16),
+});
+
+function freeSurplus(emp: EmployerRow): bigint {
+  return (
+    BigInt(emp.deposited) - BigInt(emp.reserved) - BigInt(emp.tax_withheld)
+  );
+}
 
 function serializeAccrual(stream: StreamRow, nowSec: number) {
   const snap = calculateAccrual(
@@ -63,10 +153,36 @@ export function registerPayrollRoutes(
   config: AppConfig,
 ): void {
 
+  app.post("/api/auth/challenge", async (request, reply) => {
+    const parsed = AuthChallengeSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    try {
+      return createChallenge(parsed.data.address);
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : "Invalid address",
+      });
+    }
+  });
+
+  app.post("/api/auth/verify", async (request, reply) => {
+    const parsed = AuthVerifySchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    try {
+      return verifyChallenge(parsed.data, config.sessionSecret);
+    } catch (err) {
+      return reply.code(401).send({
+        error: err instanceof Error ? err.message : "Verification failed",
+      });
+    }
+  });
+
   app.get("/api/health", async () => ({
     status: "ok",
     protocol: "chronopay/v1",
     networkPassphrase: config.networkPassphrase,
+    tokenSymbol: config.tokenSymbol,
+    authRequired: config.authRequired,
     indexer: indexer.getStatus(),
   }));
 
@@ -104,11 +220,20 @@ export function registerPayrollRoutes(
       withdrawalCount: withdrawals.length,
       totalDepositedStroops: totalDeposited.toString(),
       totalReservedStroops: totalReserved.toString(),
-      totalSurplusStroops: (totalDeposited - totalReserved).toString(),
+      totalSurplusStroops: (
+        totalDeposited -
+        totalReserved -
+        totalTaxWithheld
+      ).toString(),
       totalWithdrawnStroops: totalWithdrawn.toString(),
       totalAvailableNowStroops: totalAvailableNow.toString(),
       totalTaxWithheldStroops: totalTaxWithheld.toString(),
       networkPassphrase: config.networkPassphrase,
+      tokenSymbol: config.tokenSymbol,
+      authRequired: config.authRequired,
+      employerRegistryContractId: config.employerRegistryContractId,
+      payrollTreasuryContractId: config.payrollTreasuryContractId,
+      tokenContractId: config.tokenContractId,
       indexer: indexer.getStatus(),
     };
   });
@@ -117,7 +242,42 @@ export function registerPayrollRoutes(
     employers: store.listEmployers(),
   }));
 
+  app.post("/api/employers", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    const parsed = RegisterEmployerSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const d = parsed.data;
+    if (authAddr && authAddr !== d.owner) {
+      return reply.code(403).send({ error: "forbidden_owner_mismatch" });
+    }
+    const existing = store.getEmployerByOwner(d.owner);
+    if (existing) {
+      return reply.code(409).send({ error: "employer_already_registered" });
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const employer = store.transaction(() => {
+      const res = store.db
+        .prepare(
+          `INSERT INTO employers (owner, name, jurisdiction, deposited, reserved, tax_withheld, active, created_at)
+           VALUES (?, ?, ?, '0', '0', '0', 1, ?)`,
+        )
+        .run(d.owner, d.name, d.jurisdiction, now);
+      const created = store.getEmployer(Number(res.lastInsertRowid))!;
+      indexer.recordLocalEvent("emp:new", {
+        employer_id: created.id,
+        owner: created.owner,
+        name: created.name,
+        jurisdiction: created.jurisdiction,
+      });
+      return created;
+    });
+    return reply.code(201).send({ employer });
+  });
+
   app.post("/api/employers/:id/fund", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     const id = Number((request.params as { id: string }).id);
     const parsed = FundSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
@@ -126,12 +286,99 @@ export function registerPayrollRoutes(
 
     const existing = store.getEmployer(id);
     if (!existing) return reply.code(404).send({ error: "Employer not found" });
+    if (authAddr && authAddr !== existing.owner) {
+      return reply.code(403).send({ error: "forbidden_employer_owner" });
+    }
 
-    const employer = store.fundEmployer(id, amount);
-    indexer.recordLocalEvent("pay:fund", {
-      employer: employer.owner,
-      amount: amount.toString(),
-      newDeposited: employer.deposited,
+    const employer = store.transaction(() => {
+      const updated = store.fundEmployer(id, amount);
+      indexer.recordLocalEvent("pay:fund", {
+        employer: updated.owner,
+        amount: amount.toString(),
+        newDeposited: updated.deposited,
+      });
+      return updated;
+    });
+    return { employer };
+  });
+
+  app.post("/api/employers/:id/withdraw-surplus", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    const id = Number((request.params as { id: string }).id);
+    const parsed = FundSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const amount = BigInt(parsed.data.amountStroops);
+    if (amount <= 0n) return reply.code(400).send({ error: "amount must be > 0" });
+
+    const existing = store.getEmployer(id);
+    if (!existing) return reply.code(404).send({ error: "Employer not found" });
+    if (authAddr && authAddr !== existing.owner) {
+      return reply.code(403).send({ error: "forbidden_employer_owner" });
+    }
+
+    const free = freeSurplus(existing);
+    if (amount > free) {
+      return reply.code(400).send({
+        error: "insufficient_treasury_surplus",
+        required: amount.toString(),
+        availableSurplus: free.toString(),
+      });
+    }
+
+    const employer = store.transaction(() => {
+      const nextDeposited = (BigInt(existing.deposited) - amount).toString();
+      store.db
+        .prepare("UPDATE employers SET deposited = ? WHERE id = ?")
+        .run(nextDeposited, id);
+      const updated = store.getEmployer(id)!;
+      indexer.recordLocalEvent("pay:surplus", {
+        employer: updated.owner,
+        amount: amount.toString(),
+        remaining_deposited: updated.deposited,
+      });
+      return updated;
+    });
+    return { employer };
+  });
+
+  app.post("/api/employers/:id/remit-tax", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    const id = Number((request.params as { id: string }).id);
+    const parsed = RemitTaxSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const amount = BigInt(parsed.data.amountStroops);
+    if (amount <= 0n) return reply.code(400).send({ error: "amount must be > 0" });
+
+    const existing = store.getEmployer(id);
+    if (!existing) return reply.code(404).send({ error: "Employer not found" });
+    if (authAddr && authAddr !== existing.owner) {
+      return reply.code(403).send({ error: "forbidden_employer_owner" });
+    }
+
+    if (amount > BigInt(existing.tax_withheld)) {
+      return reply.code(400).send({
+        error: "insufficient_tax_withheld",
+        requested: amount.toString(),
+        taxWithheld: existing.tax_withheld,
+      });
+    }
+
+    const employer = store.transaction(() => {
+      const nextDeposited = (BigInt(existing.deposited) - amount).toString();
+      const nextTax = (BigInt(existing.tax_withheld) - amount).toString();
+      store.db
+        .prepare("UPDATE employers SET deposited = ?, tax_withheld = ? WHERE id = ?")
+        .run(nextDeposited, nextTax, id);
+      const updated = store.getEmployer(id)!;
+      indexer.recordLocalEvent("pay:tax", {
+        employer: updated.owner,
+        recipient: parsed.data.recipient,
+        amount: amount.toString(),
+        remaining_tax_withheld: updated.tax_withheld,
+      });
+      return updated;
     });
     return { employer };
   });
@@ -154,12 +401,17 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/streams", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     const parsed = CreateStreamSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
 
     const d = parsed.data;
     const employer = store.getEmployer(d.employerId);
     if (!employer) return reply.code(404).send({ error: "Employer not found" });
+    if (authAddr && authAddr !== employer.owner) {
+      return reply.code(403).send({ error: "forbidden_employer_owner" });
+    }
 
     const now = Math.floor(Date.now() / 1000);
     const startTime = now + d.startOffsetSecs;
@@ -168,7 +420,7 @@ export function registerPayrollRoutes(
     const rate = monthlySalaryToRatePerSecond(d.monthlyUsdc, d.periodDays);
     const totalAllocation = rate * BigInt(duration);
 
-    const free = BigInt(employer.deposited) - BigInt(employer.reserved);
+    const free = freeSurplus(employer);
     if (totalAllocation > free) {
       return reply.code(400).send({
         error: "insufficient_treasury_surplus",
@@ -177,45 +429,50 @@ export function registerPayrollRoutes(
       });
     }
 
-    const nextReserved = (BigInt(employer.reserved) + totalAllocation).toString();
-    store.db
-      .prepare("UPDATE employers SET reserved = ? WHERE id = ?")
-      .run(nextReserved, employer.id);
+    const stream = store.transaction(() => {
+      const nextReserved = (BigInt(employer.reserved) + totalAllocation).toString();
+      store.db
+        .prepare("UPDATE employers SET reserved = ? WHERE id = ?")
+        .run(nextReserved, employer.id);
 
-    const res = store.db
-      .prepare(
-        `INSERT INTO streams
-         (employer_id, employer_address, employee_name, employee_country, employee_address, rate_per_second, start_time, end_time, withholding_bps, ewa_cap_bps, total_allocation, net_withdrawn, tax_accounted, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '0', '0', 'Active', ?)`,
-      )
-      .run(
-        employer.id,
-        employer.owner,
-        d.employeeName,
-        d.employeeCountry,
-        d.employeeAddress,
-        rate.toString(),
-        startTime,
-        endTime,
-        d.withholdingBps,
-        d.ewaCapBps,
-        totalAllocation.toString(),
-        now,
-      );
+      const res = store.db
+        .prepare(
+          `INSERT INTO streams
+           (employer_id, employer_address, employee_name, employee_country, employee_address, rate_per_second, start_time, end_time, withholding_bps, ewa_cap_bps, total_allocation, net_withdrawn, tax_accounted, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '0', '0', 'Active', ?)`,
+        )
+        .run(
+          employer.id,
+          employer.owner,
+          d.employeeName,
+          d.employeeCountry,
+          d.employeeAddress,
+          rate.toString(),
+          startTime,
+          endTime,
+          d.withholdingBps,
+          d.ewaCapBps,
+          totalAllocation.toString(),
+          now,
+        );
 
-    const stream = store.getStream(Number(res.lastInsertRowid))!;
-    indexer.recordLocalEvent("pay:stream", {
-      streamId: stream.id,
-      employer: employer.owner,
-      employee: stream.employee_address,
-      ratePerSecond: stream.rate_per_second,
-      totalAllocation: stream.total_allocation,
+      const created = store.getStream(Number(res.lastInsertRowid))!;
+      indexer.recordLocalEvent("pay:stream", {
+        streamId: created.id,
+        employer: employer.owner,
+        employee: created.employee_address,
+        ratePerSecond: created.rate_per_second,
+        totalAllocation: created.total_allocation,
+      });
+      return created;
     });
 
     return reply.code(201).send({ stream });
   });
 
   app.post("/api/streams/:id/withdraw", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     const id = Number((request.params as { id: string }).id);
     const parsed = WithdrawSchema.safeParse(request.body ?? {});
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
@@ -224,6 +481,9 @@ export function registerPayrollRoutes(
     if (!stream) return reply.code(404).send({ error: "Stream not found" });
     if (stream.status !== "Active") {
       return reply.code(400).send({ error: `Stream is ${stream.status}` });
+    }
+    if (authAddr && authAddr !== stream.employee_address) {
+      return reply.code(403).send({ error: "forbidden_stream_employee" });
     }
 
     const now = Math.floor(Date.now() / 1000);
@@ -262,60 +522,73 @@ export function registerPayrollRoutes(
     const nextWithdrawn = (BigInt(stream.net_withdrawn) + draw).toString();
     const txHash = crypto.randomBytes(32).toString("hex");
 
-    store.db
-      .prepare("UPDATE streams SET net_withdrawn = ? WHERE id = ?")
-      .run(nextWithdrawn, stream.id);
+    const withdrawal = store.transaction(() => {
+      store.db
+        .prepare("UPDATE streams SET net_withdrawn = ? WHERE id = ?")
+        .run(nextWithdrawn, stream.id);
 
-    const emp = store.getEmployer(stream.employer_id)!;
-    store.db
-      .prepare("UPDATE employers SET deposited = ?, reserved = ? WHERE id = ?")
-      .run(
-        (BigInt(emp.deposited) - draw).toString(),
-        (BigInt(emp.reserved) - draw).toString(),
-        emp.id,
-      );
+      const emp = store.getEmployer(stream.employer_id)!;
+      store.db
+        .prepare("UPDATE employers SET deposited = ?, reserved = ? WHERE id = ?")
+        .run(
+          (BigInt(emp.deposited) - draw).toString(),
+          (BigInt(emp.reserved) - draw).toString(),
+          emp.id,
+        );
 
-    const wRes = store.db
-      .prepare(
-        `INSERT INTO withdrawals (stream_id, employee_address, requested_net, payout, fee, tx_hash, mode, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'sandbox', ?)`,
-      )
-      .run(
-        stream.id,
-        stream.employee_address,
-        draw.toString(),
-        payout.toString(),
-        fee.toString(),
+      const wRes = store.db
+        .prepare(
+          `INSERT INTO withdrawals (stream_id, employee_address, requested_net, payout, fee, tx_hash, mode, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'sandbox', ?)`,
+        )
+        .run(
+          stream.id,
+          stream.employee_address,
+          draw.toString(),
+          payout.toString(),
+          fee.toString(),
+          txHash,
+          now,
+        );
+
+      indexer.recordLocalEvent("pay:draw", {
+        streamId: stream.id,
+        employee: stream.employee_address,
+        draw: draw.toString(),
+        payout: payout.toString(),
+        fee: fee.toString(),
         txHash,
-        now,
-      );
+      });
 
-    indexer.recordLocalEvent("pay:draw", {
-      streamId: stream.id,
-      employee: stream.employee_address,
-      draw: draw.toString(),
-      payout: payout.toString(),
-      fee: fee.toString(),
-      txHash,
+      return store.db
+        .prepare("SELECT * FROM withdrawals WHERE id = ?")
+        .get(Number(wRes.lastInsertRowid));
     });
 
-    const withdrawal = store.db
-      .prepare("SELECT * FROM withdrawals WHERE id = ?")
-      .get(Number(wRes.lastInsertRowid));
     return { withdrawal, stream: store.getStream(id) };
   });
 
   app.post("/api/streams/:id/reconcile", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     const id = Number((request.params as { id: string }).id);
     const stream = store.getStream(id);
     if (!stream) return reply.code(404).send({ error: "Stream not found" });
     if (stream.status !== "Active") {
       return reply.code(400).send({ error: `Stream is ${stream.status}` });
     }
+    if (
+      authAddr &&
+      authAddr !== stream.employer_address &&
+      authAddr !== stream.employee_address
+    ) {
+      return reply.code(403).send({ error: "forbidden_reconcile" });
+    }
 
     const now = Math.floor(Date.now() / 1000);
     const body = request.body as { forceEnd?: boolean } | undefined;
-    const effectiveNow = body?.forceEnd ? Math.max(now, stream.end_time) : now;
+    const allowForceEnd = body?.forceEnd && !config.payrollTreasuryContractId;
+    const effectiveNow = allowForceEnd ? Math.max(now, stream.end_time) : now;
     if (effectiveNow < stream.end_time) {
       return reply.code(400).send({ error: "period_not_ended" });
     }
@@ -342,45 +615,47 @@ export function registerPayrollRoutes(
       BigInt(stream.total_allocation) - BigInt(stream.net_withdrawn);
     const emp = store.getEmployer(stream.employer_id)!;
 
-    store.db
-      .prepare(
-        "UPDATE employers SET deposited = ?, reserved = ?, tax_withheld = ? WHERE id = ?",
-      )
-      .run(
-        (BigInt(emp.deposited) - remainingNet).toString(),
-        (BigInt(emp.reserved) - remainingReserved).toString(),
-        (BigInt(emp.tax_withheld) + snap.taxAccrued).toString(),
-        emp.id,
-      );
+    store.transaction(() => {
+      store.db
+        .prepare(
+          "UPDATE employers SET deposited = ?, reserved = ?, tax_withheld = ? WHERE id = ?",
+        )
+        .run(
+          (BigInt(emp.deposited) - remainingNet).toString(),
+          (BigInt(emp.reserved) - remainingReserved).toString(),
+          (BigInt(emp.tax_withheld) + snap.taxAccrued).toString(),
+          emp.id,
+        );
 
-    store.db
-      .prepare(
-        "UPDATE streams SET net_withdrawn = ?, tax_accounted = ?, status = 'Reconciled' WHERE id = ?",
-      )
-      .run(
-        (BigInt(stream.net_withdrawn) + remainingNet).toString(),
-        snap.taxAccrued.toString(),
-        stream.id,
-      );
+      store.db
+        .prepare(
+          "UPDATE streams SET net_withdrawn = ?, tax_accounted = ?, status = 'Reconciled' WHERE id = ?",
+        )
+        .run(
+          (BigInt(stream.net_withdrawn) + remainingNet).toString(),
+          snap.taxAccrued.toString(),
+          stream.id,
+        );
 
-    store.db
-      .prepare(
-        `INSERT INTO reconciliations (stream_id, employee_address, final_net_paid, tax_withheld, status, created_at)
-         VALUES (?, ?, ?, ?, 'Reconciled', ?)`,
-      )
-      .run(
-        stream.id,
-        stream.employee_address,
-        remainingNet.toString(),
-        snap.taxAccrued.toString(),
-        now,
-      );
+      store.db
+        .prepare(
+          `INSERT INTO reconciliations (stream_id, employee_address, final_net_paid, tax_withheld, status, created_at)
+           VALUES (?, ?, ?, ?, 'Reconciled', ?)`,
+        )
+        .run(
+          stream.id,
+          stream.employee_address,
+          remainingNet.toString(),
+          snap.taxAccrued.toString(),
+          now,
+        );
 
-    indexer.recordLocalEvent("pay:reconcile", {
-      streamId: stream.id,
-      employee: stream.employee_address,
-      finalNetPaid: remainingNet.toString(),
-      taxWithheld: snap.taxAccrued.toString(),
+      indexer.recordLocalEvent("pay:reconcile", {
+        streamId: stream.id,
+        employee: stream.employee_address,
+        finalNetPaid: remainingNet.toString(),
+        taxWithheld: snap.taxAccrued.toString(),
+      });
     });
 
     return {
@@ -391,11 +666,16 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/streams/:id/cancel", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     const id = Number((request.params as { id: string }).id);
     const stream = store.getStream(id);
     if (!stream) return reply.code(404).send({ error: "Stream not found" });
     if (stream.status !== "Active") {
       return reply.code(400).send({ error: `Stream is ${stream.status}` });
+    }
+    if (authAddr && authAddr !== stream.employer_address) {
+      return reply.code(403).send({ error: "forbidden_employer_owner" });
     }
 
     const now = Math.floor(Date.now() / 1000);
@@ -420,45 +700,48 @@ export function registerPayrollRoutes(
       BigInt(stream.total_allocation) - BigInt(stream.net_withdrawn);
     const emp = store.getEmployer(stream.employer_id)!;
 
-    store.db
-      .prepare(
-        "UPDATE employers SET deposited = ?, reserved = ?, tax_withheld = ? WHERE id = ?",
-      )
-      .run(
-        (BigInt(emp.deposited) - finalNet).toString(),
-        (BigInt(emp.reserved) - remainingReserved).toString(),
-        (BigInt(emp.tax_withheld) + snap.taxAccrued).toString(),
-        emp.id,
-      );
+    store.transaction(() => {
+      store.db
+        .prepare(
+          "UPDATE employers SET deposited = ?, reserved = ?, tax_withheld = ? WHERE id = ?",
+        )
+        .run(
+          (BigInt(emp.deposited) - finalNet).toString(),
+          (BigInt(emp.reserved) - remainingReserved).toString(),
+          (BigInt(emp.tax_withheld) + snap.taxAccrued).toString(),
+          emp.id,
+        );
 
-    store.db
-      .prepare(
-        "UPDATE streams SET net_withdrawn = ?, tax_accounted = ?, status = 'Cancelled' WHERE id = ?",
-      )
-      .run(
-        (BigInt(stream.net_withdrawn) + finalNet).toString(),
-        snap.taxAccrued.toString(),
-        stream.id,
-      );
+      store.db
+        .prepare(
+          "UPDATE streams SET net_withdrawn = ?, tax_accounted = ?, status = 'Cancelled', cancelled_at = ? WHERE id = ?",
+        )
+        .run(
+          (BigInt(stream.net_withdrawn) + finalNet).toString(),
+          snap.taxAccrued.toString(),
+          now,
+          stream.id,
+        );
 
-    store.db
-      .prepare(
-        `INSERT INTO reconciliations (stream_id, employee_address, final_net_paid, tax_withheld, status, created_at)
-         VALUES (?, ?, ?, ?, 'Cancelled', ?)`,
-      )
-      .run(
-        stream.id,
-        stream.employee_address,
-        finalNet.toString(),
-        snap.taxAccrued.toString(),
-        now,
-      );
+      store.db
+        .prepare(
+          `INSERT INTO reconciliations (stream_id, employee_address, final_net_paid, tax_withheld, status, created_at)
+           VALUES (?, ?, ?, ?, 'Cancelled', ?)`,
+        )
+        .run(
+          stream.id,
+          stream.employee_address,
+          finalNet.toString(),
+          snap.taxAccrued.toString(),
+          now,
+        );
 
-    indexer.recordLocalEvent("pay:cancel", {
-      streamId: stream.id,
-      employee: stream.employee_address,
-      finalNetPaid: finalNet.toString(),
-      taxWithheld: snap.taxAccrued.toString(),
+      indexer.recordLocalEvent("pay:cancel", {
+        streamId: stream.id,
+        employee: stream.employee_address,
+        finalNetPaid: finalNet.toString(),
+        taxWithheld: snap.taxAccrued.toString(),
+      });
     });
 
     return { stream: store.getStream(id) };
@@ -473,7 +756,13 @@ export function registerPayrollRoutes(
 
     const rows: ComplianceExportRow[] = streams.map((s) => {
       const emp = employers.get(s.employer_id);
-      const acc = serializeAccrual(s, now);
+      const evalTime =
+        s.status === "Cancelled"
+          ? (s.cancelled_at ?? now)
+          : s.status === "Reconciled"
+            ? s.end_time
+            : now;
+      const acc = serializeAccrual(s, evalTime);
       return {
         streamId: s.id,
         employerName: emp?.name ?? "Unknown",
@@ -487,7 +776,7 @@ export function registerPayrollRoutes(
         grossAccruedStroops: acc.grossAccrued,
         taxWithheldStroops: s.status === "Active" ? acc.taxAccrued : s.tax_accounted,
         netPaidStroops: s.net_withdrawn,
-        currency: "USDC",
+        currency: config.tokenSymbol,
       };
     });
 
@@ -502,15 +791,107 @@ export function registerPayrollRoutes(
     return generateComplianceJson(rows);
   });
 
+  app.post("/api/tx/prepare-register-employer", async (request, reply) => {
+    if (!config.employerRegistryContractId) {
+      return reply.code(400).send({ error: "EMPLOYER_REGISTRY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareRegisterEmployerSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const d = parsed.data;
+    const { xdr } = await buildRegisterEmployerTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      registryContractId: config.employerRegistryContractId,
+      owner: d.owner,
+      name: d.name,
+      jurisdiction: d.jurisdiction,
+      metadataUri: d.metadataUri,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
+  app.post("/api/tx/prepare-fund", async (request, reply) => {
+    if (!config.payrollTreasuryContractId) {
+      return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareFundSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const { xdr } = await buildFundTreasuryTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      treasuryContractId: config.payrollTreasuryContractId,
+      employer: parsed.data.employer,
+      amount: parsed.data.amountStroops,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
+  app.post("/api/tx/prepare-withdraw-surplus", async (request, reply) => {
+    if (!config.payrollTreasuryContractId) {
+      return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareFundSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const { xdr } = await buildWithdrawSurplusTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      treasuryContractId: config.payrollTreasuryContractId,
+      employer: parsed.data.employer,
+      amount: parsed.data.amountStroops,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
+  app.post("/api/tx/prepare-remit-tax", async (request, reply) => {
+    if (!config.payrollTreasuryContractId) {
+      return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareRemitTaxSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const { xdr } = await buildRemitTaxTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      treasuryContractId: config.payrollTreasuryContractId,
+      employer: parsed.data.employer,
+      recipient: parsed.data.recipient,
+      amount: parsed.data.amountStroops,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
+  app.post("/api/tx/prepare-create-stream", async (request, reply) => {
+    if (!config.payrollTreasuryContractId) {
+      return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareCreateStreamSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const d = parsed.data;
+    const now = Math.floor(Date.now() / 1000);
+    const startTime = now + d.startOffsetSecs;
+    const endTime = startTime + d.periodDays * 86_400;
+    const ratePerSecond = monthlySalaryToRatePerSecond(d.monthlyUsdc, d.periodDays);
+    const { xdr } = await buildCreateStreamTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      treasuryContractId: config.payrollTreasuryContractId,
+      employer: d.employer,
+      employee: d.employee,
+      ratePerSecond,
+      startTime,
+      endTime,
+      withholdingBps: d.withholdingBps,
+      ewaCapBps: d.ewaCapBps,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
   app.post("/api/tx/prepare-withdraw", async (request, reply) => {
     if (!config.payrollTreasuryContractId) {
       return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
     }
-    const body = request.body as {
-      employee: string;
-      streamId: number;
-      requestedNetStroops?: string;
-    };
+    const parsed = PrepareWithdrawSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const body = parsed.data;
     const { xdr } = await buildWithdrawEarnedTx({
       rpcUrl: config.sorobanRpcUrl,
       networkPassphrase: config.networkPassphrase,
@@ -522,14 +903,50 @@ export function registerPayrollRoutes(
     return { xdr, networkPassphrase: config.networkPassphrase };
   });
 
-  app.post("/api/tx/submit", async (request, reply) => {
-    const body = request.body as { signedXdr?: string } | undefined;
-    if (!body?.signedXdr) return reply.code(400).send({ error: "Provide { signedXdr }" });
-    return submitSignedTx({
+  app.post("/api/tx/prepare-reconcile", async (request, reply) => {
+    if (!config.payrollTreasuryContractId) {
+      return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareReconcileSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const { xdr } = await buildReconcileStreamTx({
       rpcUrl: config.sorobanRpcUrl,
       networkPassphrase: config.networkPassphrase,
-      signedXdr: body.signedXdr,
+      treasuryContractId: config.payrollTreasuryContractId,
+      caller: parsed.data.caller,
+      streamId: parsed.data.streamId,
     });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
+  app.post("/api/tx/prepare-cancel", async (request, reply) => {
+    if (!config.payrollTreasuryContractId) {
+      return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareCancelSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const { xdr } = await buildCancelStreamTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      treasuryContractId: config.payrollTreasuryContractId,
+      employer: parsed.data.employer,
+      streamId: parsed.data.streamId,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
+  app.post("/api/tx/submit", async (request, reply) => {
+    const parsed = SubmitTxSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const result = await submitSignedTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      signedXdr: parsed.data.signedXdr,
+    });
+    if (result.status === "SUCCESS") {
+      await indexer.pollOnce();
+    }
+    return result;
   });
 
   app.get("/api/withdrawals", async () => ({

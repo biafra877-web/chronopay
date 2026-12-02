@@ -1,5 +1,11 @@
 import { buildServer } from "./server.js";
 
+try {
+  process.loadEnvFile?.();
+} catch {
+  // .env is optional
+}
+
 async function main() {
   const { app, indexer, config } = await buildServer();
   indexer.start();

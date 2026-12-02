@@ -1,4 +1,4 @@
-import { nativeToScVal, xdr } from "@stellar/stellar-sdk";
+import { Keypair, nativeToScVal, xdr } from "@stellar/stellar-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import { decodeSorobanEvent } from "../src/indexer.js";
 import { buildServer, type BuiltServer } from "../src/server.js";
@@ -213,5 +213,127 @@ describe("ChronoPay API & XDR Indexer", () => {
 
     expect(srv.store.listWithdrawals().length).toBe(1);
     expect(srv.store.listReconciliations().length).toBe(1);
+  });
+
+  it("enforces tax solvency in sandbox surplus/remit-tax and freezes cancelled stream compliance accrual", async () => {
+    srv = await buildServer({ dbPath: ":memory:" });
+    const { app } = srv;
+
+    const listRes = await app.inject({ method: "GET", url: "/api/streams" });
+    const { streams } = listRes.json();
+    const targetId = streams[0].id;
+
+    // Cancel stream mid-period
+    const cancelRes = await app.inject({
+      method: "POST",
+      url: `/api/streams/${targetId}/cancel`,
+      payload: {},
+    });
+    expect(cancelRes.statusCode).toBe(200);
+    const cancelled = cancelRes.json().stream;
+    expect(cancelled.status).toBe("Cancelled");
+    expect(cancelled.cancelled_at).toBeGreaterThan(0);
+
+    // Compliance export should freeze gross accrual <= total_allocation and match cancelled_at
+    const compRes = await app.inject({
+      method: "GET",
+      url: "/api/compliance/export?format=json",
+    });
+    expect(compRes.statusCode).toBe(200);
+    const rec = compRes.json().records.find((r: { streamId: number }) => r.streamId === targetId);
+    expect(BigInt(rec.grossAccruedStroops)).toBeLessThan(BigInt(cancelled.total_allocation));
+
+    // Trying to withdraw more than deposited - reserved - tax_withheld must fail
+    const empRes = await app.inject({ method: "GET", url: "/api/employers" });
+    const emp = empRes.json().employers[0];
+    const free = BigInt(emp.deposited) - BigInt(emp.reserved) - BigInt(emp.tax_withheld);
+    const badSurplus = await app.inject({
+      method: "POST",
+      url: `/api/employers/${emp.id}/withdraw-surplus`,
+      payload: { amountStroops: (free + 1n).toString() },
+    });
+    expect(badSurplus.statusCode).toBe(400);
+
+    // Remitting tax reduces deposited & tax_withheld
+    const remitRes = await app.inject({
+      method: "POST",
+      url: `/api/employers/${emp.id}/remit-tax`,
+      payload: {
+        recipient: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        amountStroops: emp.tax_withheld,
+      },
+    });
+    expect(remitRes.statusCode).toBe(200);
+    expect(remitRes.json().employer.tax_withheld).toBe("0");
+  });
+
+  it("enforces wallet challenge-response auth when authRequired is true and validates /api/tx/*", async () => {
+    srv = await buildServer({
+      dbPath: ":memory:",
+      authRequired: true,
+      payrollTreasuryContractId: "CBKJ6MTSSLPUWK5LGJDEJOYSA7U5U4HJLCEEZAXI323VTXDZLSC3HUP5",
+      seedDemo: true,
+    });
+    const { app } = srv;
+
+    // Unauthenticated mutation is rejected with 401
+    const unauth = await app.inject({
+      method: "POST",
+      url: "/api/employers/1/fund",
+      payload: { amountStroops: "10000000" },
+    });
+    expect(unauth.statusCode).toBe(401);
+
+    // Challenge + Ed25519 sign + verify
+    const kp = Keypair.random();
+    const chRes = await app.inject({
+      method: "POST",
+      url: "/api/auth/challenge",
+      payload: { address: kp.publicKey() },
+    });
+    expect(chRes.statusCode).toBe(200);
+    const { nonce, message } = chRes.json();
+    const sig = Buffer.from(kp.sign(Buffer.from(message, "utf8"))).toString("base64");
+
+    const verRes = await app.inject({
+      method: "POST",
+      url: "/api/auth/verify",
+      payload: { address: kp.publicKey(), nonce, signatureBase64: sig },
+    });
+    expect(verRes.statusCode).toBe(200);
+    const { token } = verRes.json();
+    expect(token).toContain("chronopay.");
+
+    // Authenticated owner can register their own employer, but cannot fund someone else's
+    const regOk = await app.inject({
+      method: "POST",
+      url: "/api/employers",
+      headers: { authorization: `Bearer ${token}` },
+      payload: { owner: kp.publicKey(), name: "Authed Co", jurisdiction: "US" },
+    });
+    expect(regOk.statusCode).toBe(201);
+
+    const fundForbidden = await app.inject({
+      method: "POST",
+      url: "/api/employers/1/fund",
+      headers: { authorization: `Bearer ${token}` },
+      payload: { amountStroops: "10000000" },
+    });
+    expect(fundForbidden.statusCode).toBe(403);
+
+    // Zod validation on /api/tx/prepare-withdraw & /api/tx/submit
+    const badPrepare = await app.inject({
+      method: "POST",
+      url: "/api/tx/prepare-withdraw",
+      payload: { employee: "x", streamId: -1 },
+    });
+    expect(badPrepare.statusCode).toBe(400);
+
+    const badSubmit = await app.inject({
+      method: "POST",
+      url: "/api/tx/submit",
+      payload: {},
+    });
+    expect(badSubmit.statusCode).toBe(400);
   });
 });

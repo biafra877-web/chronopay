@@ -17,12 +17,16 @@ export async function buildServer(
 ): Promise<BuiltServer> {
   const config = loadConfig(overrides);
   const store = new PayrollStore(config.dbPath, {
-    seedDemo: !config.payrollTreasuryContractId,
+    seedDemo: config.seedDemo,
   });
   const indexer = new SorobanIndexer(store, config);
 
   const app = Fastify({ logger: false });
-  await app.register(cors, { origin: true });
+  const corsOrigin =
+    config.corsOrigin === "*"
+      ? true
+      : config.corsOrigin.split(",").map((s) => s.trim());
+  await app.register(cors, { origin: corsOrigin });
 
   registerPayrollRoutes(app, store, indexer, config);
 
