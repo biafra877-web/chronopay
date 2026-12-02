@@ -1,13 +1,18 @@
-import { formatUsdc } from "@chronopay/sdk";
+import { formatTokenAmount } from "@chronopay/sdk";
 import { ArrowDownToLine } from "lucide-react";
 import type { ChainEvent, Withdrawal } from "../lib/api.ts";
 
 interface ActivityLogProps {
   withdrawals: Withdrawal[];
   events: ChainEvent[];
+  tokenSymbol: string;
 }
 
-export function ActivityLog({ withdrawals, events }: ActivityLogProps) {
+export function ActivityLog({
+  withdrawals,
+  events,
+  tokenSymbol,
+}: ActivityLogProps) {
   return (
     <div className="grid gap-6 lg:grid-cols-2">
       <div className="rounded-xl border border-slate-800 bg-slate-900/60">
@@ -26,7 +31,7 @@ export function ActivityLog({ withdrawals, events }: ActivityLogProps) {
                     Stream #{w.stream_id}
                   </span>
                   <span className="font-semibold text-white">
-                    {formatUsdc(w.payout, 4)}
+                    {formatTokenAmount(w.payout, tokenSymbol, 4)}
                   </span>
                 </div>
                 <div className="mt-1 font-mono text-[11px] text-slate-400">

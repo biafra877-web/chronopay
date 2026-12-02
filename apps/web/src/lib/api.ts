@@ -79,6 +79,10 @@ export interface DashboardStats {
   totalAvailableNowStroops: string;
   totalTaxWithheldStroops: string;
   networkPassphrase: string;
+  tokenSymbol: string;
+  authRequired?: boolean;
+  employerRegistryContractId?: string;
+  payrollTreasuryContractId?: string;
   indexer: {
     mode: "soroban-rpc" | "sandbox";
     running: boolean;
@@ -105,10 +109,25 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getStats: () => requestJson<DashboardStats>("/api/stats"),
   getEmployers: () => requestJson<{ employers: Employer[] }>("/api/employers"),
+  registerEmployer: (payload: { owner: string; name: string; jurisdiction: string }) =>
+    requestJson<{ employer: Employer }>("/api/employers", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   fundEmployer: (id: number, amountStroops: string) =>
     requestJson<{ employer: Employer }>(`/api/employers/${id}/fund`, {
       method: "POST",
       body: JSON.stringify({ amountStroops }),
+    }),
+  withdrawSurplus: (id: number, amountStroops: string) =>
+    requestJson<{ employer: Employer }>(`/api/employers/${id}/withdraw-surplus`, {
+      method: "POST",
+      body: JSON.stringify({ amountStroops }),
+    }),
+  remitTax: (id: number, payload: { recipient: string; amountStroops: string }) =>
+    requestJson<{ employer: Employer }>(`/api/employers/${id}/remit-tax`, {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
   getStreams: () => requestJson<{ streams: PayrollStream[] }>("/api/streams"),
   createStream: (payload: {
@@ -151,4 +170,69 @@ export const api = {
   getReconciliations: () =>
     requestJson<{ reconciliations: Reconciliation[] }>("/api/reconciliations"),
   getEvents: () => requestJson<{ events: ChainEvent[] }>("/api/events"),
+  prepareRegisterEmployer: (payload: {
+    owner: string;
+    name: string;
+    jurisdiction: string;
+    metadataUri?: string;
+  }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-register-employer",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  prepareFund: (payload: { employer: string; amountStroops: string }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>("/api/tx/prepare-fund", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  prepareWithdrawSurplus: (payload: { employer: string; amountStroops: string }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-withdraw-surplus",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  prepareRemitTax: (payload: {
+    employer: string;
+    recipient: string;
+    amountStroops: string;
+  }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-remit-tax",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  prepareCreateStream: (payload: {
+    employer: string;
+    employee: string;
+    monthlyUsdc: number;
+    periodDays: number;
+    withholdingBps: number;
+    ewaCapBps: number;
+  }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-create-stream",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  prepareWithdraw: (payload: {
+    employee: string;
+    streamId: number;
+    requestedNetStroops?: string;
+  }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-withdraw",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  prepareReconcile: (payload: { caller: string; streamId: number }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-reconcile",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  prepareCancel: (payload: { employer: string; streamId: number }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-cancel",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  submitTx: (signedXdr: string) =>
+    requestJson<{ hash: string; status: string; ledger?: number }>("/api/tx/submit", {
+      method: "POST",
+      body: JSON.stringify({ signedXdr }),
+    }),
 };

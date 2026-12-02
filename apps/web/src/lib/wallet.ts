@@ -16,15 +16,18 @@ const DEMO_ADDRESS =
 
 export async function connectStellarWallet(): Promise<ConnectedWallet> {
   const w = window as unknown as { freighterApi?: FreighterApi };
-  if (w.freighterApi?.requestAccess) {
-    try {
-      const res = await w.freighterApi.requestAccess();
-      const addr = typeof res === "string" ? res : res?.address;
-      if (addr) return { address: addr, source: "freighter" };
-    } catch {
-      // Fallback to demo address
-    }
+  if (!w.freighterApi?.requestAccess) {
+    throw new Error("Freighter wallet extension is not installed or unlocked");
   }
+  const res = await w.freighterApi.requestAccess();
+  const addr = typeof res === "string" ? res : res?.address;
+  if (!addr) {
+    throw new Error("Freighter did not return a public key");
+  }
+  return { address: addr, source: "freighter" };
+}
+
+export function connectDemoWallet(): ConnectedWallet {
   return { address: DEMO_ADDRESS, source: "demo" };
 }
 

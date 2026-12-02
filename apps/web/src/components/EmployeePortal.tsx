@@ -1,17 +1,33 @@
-import { calculateAccrual, formatUsdc, STROOPS_PER_USDC } from "@chronopay/sdk";
+import { calculateAccrual, formatTokenAmount, STROOPS_PER_USDC } from "@chronopay/sdk";
 import { ArrowDownToLine, CheckCircle2, Globe2, Zap } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, type PayrollStream } from "../lib/api.ts";
+import { signSorobanTransaction, type ConnectedWallet } from "../lib/wallet.ts";
 
 interface EmployeePortalProps {
   streams: PayrollStream[];
+  wallet: ConnectedWallet | null;
+  mode: "soroban-rpc" | "sandbox";
+  tokenSymbol: string;
   onWithdrawn: () => Promise<void>;
 }
 
-export function EmployeePortal({ streams, onWithdrawn }: EmployeePortalProps) {
-  const activeStreams = streams.filter((s) => s.status === "Active");
+export function EmployeePortal({
+  streams,
+  wallet,
+  mode,
+  tokenSymbol,
+  onWithdrawn,
+}: EmployeePortalProps) {
+  const [onlyMine, setOnlyMine] = useState(true);
+  const myStreams = wallet
+    ? streams.filter((s) => s.employee_address === wallet.address)
+    : [];
+  const visibleStreams =
+    wallet && onlyMine && myStreams.length > 0 ? myStreams : streams;
+  const activeStreams = visibleStreams.filter((s) => s.status === "Active");
   const [selectedId, setSelectedId] = useState<number>(
-    activeStreams[0]?.id ?? streams[0]?.id ?? 1,
+    activeStreams[0]?.id ?? visibleStreams[0]?.id ?? 1,
   );
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [customUsdc, setCustomUsdc] = useState("");
@@ -26,7 +42,9 @@ export function EmployeePortal({ streams, onWithdrawn }: EmployeePortalProps) {
   }, []);
 
   const stream =
-    streams.find((s) => s.id === selectedId) ?? activeStreams[0] ?? streams[0];
+    visibleStreams.find((s) => s.id === selectedId) ??
+    activeStreams[0] ??
+    visibleStreams[0];
 
   if (!stream) {
     return (
@@ -57,11 +75,26 @@ export function EmployeePortal({ streams, onWithdrawn }: EmployeePortalProps) {
         !useMax && customUsdc.trim()
           ? String(Math.round(Number(customUsdc) * Number(STROOPS_PER_USDC)))
           : undefined;
-      const res = await api.withdrawEarned(stream.id, requested);
-      setCustomUsdc("");
-      setReceipt(
-        `Settled ${formatUsdc(res.withdrawal.payout, 4)} to ${stream.employee_name} (fee: ${formatUsdc(res.withdrawal.fee, 4)}) | tx: ${res.withdrawal.tx_hash.slice(0, 18)}...`,
-      );
+      if (mode === "soroban-rpc") {
+        if (!wallet || wallet.source !== "freighter") {
+          throw new Error("Connect your Freighter wallet to sign live Soroban withdrawals.");
+        }
+        const { xdr, networkPassphrase } = await api.prepareWithdraw({
+          employee: wallet.address,
+          streamId: stream.id,
+          requestedNetStroops: requested,
+        });
+        const signedXdr = await signSorobanTransaction(xdr, networkPassphrase);
+        const res = await api.submitTx(signedXdr);
+        setCustomUsdc("");
+        setReceipt(`Soroban withdrawal ${res.status} | tx: ${res.hash.slice(0, 18)}...`);
+      } else {
+        const res = await api.withdrawEarned(stream.id, requested);
+        setCustomUsdc("");
+        setReceipt(
+          `Settled ${formatTokenAmount(res.withdrawal.payout, tokenSymbol, 4)} to ${stream.employee_name} (fee: ${formatTokenAmount(res.withdrawal.fee, tokenSymbol, 4)}) | tx: ${res.withdrawal.tx_hash.slice(0, 18)}...`,
+        );
+      }
       await onWithdrawn();
     } catch (e) {
       setReceipt(e instanceof Error ? e.message : "Withdrawal failed");
@@ -73,10 +106,20 @@ export function EmployeePortal({ streams, onWithdrawn }: EmployeePortalProps) {
   return (
     <div className="grid gap-8 lg:grid-cols-3">
       <div className="space-y-3 lg:col-span-1">
-        <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
-          Global Remote Workers
-        </h2>
-        {streams.map((s) => (
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
+            Global Remote Workers
+          </h2>
+          {wallet && (
+            <button
+              onClick={() => setOnlyMine((v) => !v)}
+              className="rounded border border-slate-700 px-2 py-0.5 text-[11px] text-cyan-300 hover:bg-slate-800"
+            >
+              {onlyMine ? "My Streams" : "All Streams"}
+            </button>
+          )}
+        </div>
+        {visibleStreams.map((s) => (
           <button
             key={s.id}
             onClick={() => {
@@ -114,7 +157,7 @@ export function EmployeePortal({ streams, onWithdrawn }: EmployeePortalProps) {
           </div>
           <span className="inline-flex items-center gap-1.5 rounded-full bg-cyan-500/15 px-3 py-1 text-xs font-medium text-cyan-300">
             <Zap className="h-3.5 w-3.5" />
-            Streaming {formatUsdc(BigInt(stream.rate_per_second) * 3600n, 4)} / hr
+            Streaming {formatTokenAmount(BigInt(stream.rate_per_second) * 3600n, tokenSymbol, 4)} / hr
           </span>
         </div>
 
@@ -123,8 +166,8 @@ export function EmployeePortal({ streams, onWithdrawn }: EmployeePortalProps) {
             Available Earned Wages Right Now (EWA Cap {stream.ewa_cap_bps / 100}%)
           </div>
           <div className="mt-2 font-mono text-4xl font-bold tracking-tight text-white">
-            {formatUsdc(live.withdrawableNet, 5)}
-            <span className="ml-2 text-base font-normal text-slate-400">USDC</span>
+            {formatTokenAmount(live.withdrawableNet, tokenSymbol, 5)}
+            <span className="ml-2 text-base font-normal text-slate-400">{tokenSymbol}</span>
           </div>
           <p className="mt-1 text-xs text-slate-400">
             Updates live every second · 0% payday loan interest · ~5s Stellar settlement
@@ -135,7 +178,7 @@ export function EmployeePortal({ streams, onWithdrawn }: EmployeePortalProps) {
           <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5">
             <div className="text-xs text-slate-400">Gross Accrued</div>
             <div className="mt-1 font-semibold text-white">
-              {formatUsdc(live.grossAccrued, 2)}
+              {formatTokenAmount(live.grossAccrued, tokenSymbol, 2)}
             </div>
           </div>
           <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5">
@@ -143,19 +186,19 @@ export function EmployeePortal({ streams, onWithdrawn }: EmployeePortalProps) {
               Tax Withheld ({stream.withholding_bps / 100}%)
             </div>
             <div className="mt-1 font-semibold text-amber-300">
-              {formatUsdc(live.taxAccrued, 2)}
+              {formatTokenAmount(live.taxAccrued, tokenSymbol, 2)}
             </div>
           </div>
           <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5">
             <div className="text-xs text-slate-400">Net Accrued</div>
             <div className="mt-1 font-semibold text-emerald-300">
-              {formatUsdc(live.netAccrued, 2)}
+              {formatTokenAmount(live.netAccrued, tokenSymbol, 2)}
             </div>
           </div>
           <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5">
             <div className="text-xs text-slate-400">Already Withdrawn</div>
             <div className="mt-1 font-semibold text-slate-200">
-              {formatUsdc(stream.net_withdrawn, 2)}
+              {formatTokenAmount(stream.net_withdrawn, tokenSymbol, 2)}
             </div>
           </div>
         </div>
@@ -166,7 +209,7 @@ export function EmployeePortal({ streams, onWithdrawn }: EmployeePortalProps) {
               type="number"
               step="0.01"
               min="0.01"
-              placeholder="Custom USDC amount (optional)"
+              placeholder={`Custom ${tokenSymbol} amount (optional)`}
               value={customUsdc}
               onChange={(e) => setCustomUsdc(e.target.value)}
               className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white"

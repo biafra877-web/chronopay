@@ -13,7 +13,12 @@ import {
   type Reconciliation,
   type Withdrawal,
 } from "./lib/api.ts";
-import { connectStellarWallet, shortAddress, type ConnectedWallet } from "./lib/wallet.ts";
+import {
+  connectDemoWallet,
+  connectStellarWallet,
+  shortAddress,
+  type ConnectedWallet,
+} from "./lib/wallet.ts";
 
 type Tab = "employee" | "employer" | "compliance" | "activity";
 
@@ -55,8 +60,16 @@ export default function App() {
   }, [refreshAll]);
 
   const handleConnect = async () => {
-    setWallet(await connectStellarWallet());
+    try {
+      setError(null);
+      setWallet(await connectStellarWallet());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to connect Freighter wallet");
+    }
   };
+
+  const mode = stats?.indexer.mode ?? "sandbox";
+  const tokenSymbol = stats?.tokenSymbol ?? "USDC";
 
   const nav: { id: Tab; label: string; icon: typeof Clock }[] = [
     { id: "employee", label: "Employee EWA Portal", icon: Clock },
@@ -89,16 +102,46 @@ export default function App() {
           <div className="flex items-center gap-3">
             {stats && (
               <span className="hidden rounded-md border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 sm:inline-flex">
-                Indexer: <strong className="ml-1 text-cyan-400">{stats.indexer.mode}</strong>
+                Mode:{" "}
+                <strong
+                  className={`ml-1 ${mode === "soroban-rpc" ? "text-emerald-400" : "text-cyan-400"}`}
+                >
+                  {mode === "soroban-rpc" ? "Soroban Live" : "Sandbox"}
+                </strong>
               </span>
             )}
-            <button
-              onClick={handleConnect}
-              className="inline-flex items-center gap-2 rounded-lg bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-100 ring-1 ring-slate-700 transition hover:bg-slate-700"
-            >
-              <Wallet className="h-4 w-4 text-cyan-400" />
-              {wallet ? `${shortAddress(wallet.address)} (${wallet.source})` : "Connect Stellar Wallet"}
-            </button>
+            {wallet ? (
+              <div className="inline-flex items-center gap-2">
+                <span className="inline-flex items-center gap-2 rounded-lg bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-100 ring-1 ring-slate-700">
+                  <Wallet className="h-4 w-4 text-cyan-400" />
+                  {shortAddress(wallet.address)} ({wallet.source})
+                </span>
+                <button
+                  onClick={() => setWallet(null)}
+                  className="rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-300 hover:bg-slate-800"
+                >
+                  Disconnect
+                </button>
+              </div>
+            ) : (
+              <div className="inline-flex items-center gap-2">
+                <button
+                  onClick={handleConnect}
+                  className="inline-flex items-center gap-2 rounded-lg bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-100 ring-1 ring-slate-700 transition hover:bg-slate-700"
+                >
+                  <Wallet className="h-4 w-4 text-cyan-400" />
+                  Connect Freighter
+                </button>
+                {mode === "sandbox" && (
+                  <button
+                    onClick={() => setWallet(connectDemoWallet())}
+                    className="rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-300 hover:bg-slate-800"
+                  >
+                    Demo Wallet
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -128,7 +171,13 @@ export default function App() {
         )}
 
         {tab === "employee" && (
-          <EmployeePortal streams={streams} onWithdrawn={refreshAll} />
+          <EmployeePortal
+            streams={streams}
+            wallet={wallet}
+            mode={mode}
+            tokenSymbol={tokenSymbol}
+            onWithdrawn={refreshAll}
+          />
         )}
 
         {tab === "employer" && (
@@ -136,16 +185,23 @@ export default function App() {
             stats={stats}
             employers={employers}
             streams={streams}
+            wallet={wallet}
+            mode={mode}
+            tokenSymbol={tokenSymbol}
             onChanged={refreshAll}
           />
         )}
 
         {tab === "compliance" && (
-          <ComplianceView reconciliations={reconciliations} />
+          <ComplianceView reconciliations={reconciliations} tokenSymbol={tokenSymbol} />
         )}
 
         {tab === "activity" && (
-          <ActivityLog withdrawals={withdrawals} events={events} />
+          <ActivityLog
+            withdrawals={withdrawals}
+            events={events}
+            tokenSymbol={tokenSymbol}
+          />
         )}
       </main>
     </div>

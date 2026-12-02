@@ -1,13 +1,17 @@
-import { formatUsdc } from "@chronopay/sdk";
+import { formatTokenAmount } from "@chronopay/sdk";
 import { Download, FileJson, FileSpreadsheet } from "lucide-react";
 import { useState } from "react";
 import { api, type Reconciliation } from "../lib/api.ts";
 
 interface ComplianceViewProps {
   reconciliations: Reconciliation[];
+  tokenSymbol: string;
 }
 
-export function ComplianceView({ reconciliations }: ComplianceViewProps) {
+export function ComplianceView({
+  reconciliations,
+  tokenSymbol,
+}: ComplianceViewProps) {
   const [previewJson, setPreviewJson] = useState<string | null>(null);
 
   const handleLoadJson = async () => {
@@ -83,8 +87,12 @@ export function ComplianceView({ reconciliations }: ComplianceViewProps) {
                   </span>
                 </div>
                 <div className="text-slate-300">
-                  Final Net Paid: <strong>{formatUsdc(r.final_net_paid, 2)}</strong> · Tax
-                  Withheld: <strong className="text-amber-300">{formatUsdc(r.tax_withheld, 2)}</strong>
+                  Final Net Paid:{" "}
+                  <strong>{formatTokenAmount(r.final_net_paid, tokenSymbol, 2)}</strong> · Tax
+                  Withheld:{" "}
+                  <strong className="text-amber-300">
+                    {formatTokenAmount(r.tax_withheld, tokenSymbol, 2)}
+                  </strong>
                 </div>
               </div>
             ))
