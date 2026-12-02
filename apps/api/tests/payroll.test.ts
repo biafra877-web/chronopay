@@ -89,4 +89,129 @@ describe("ChronoPay API & XDR Indexer", () => {
     expect(decoded.eventType).toBe("pay:draw:1");
     expect(decoded.payload).toEqual({ payout: "50000000" });
   });
+
+  it("projects indexed Soroban events into core tables and deduplicates by event_id", async () => {
+    srv = await buildServer({
+      dbPath: ":memory:",
+      payrollTreasuryContractId: "CBKJ6MTSSLPUWK5LGJDEJOYSA7U5U4HJLCEEZAXI323VTXDZLSC3HUP5",
+      employerRegistryContractId: "CBUL4IENEPPYGJNYXAH52BEM2V7FPTTTZSVB6URPBEI7JVQIOYBV4PDQ",
+    });
+
+    const mapVal = (entries: Array<[string, xdr.ScVal]>) =>
+      xdr.ScVal.scvMap(
+        entries.map(
+          ([k, v]) => new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(k), val: v }),
+        ),
+      ).toXDR("base64");
+
+    const sym = (s: string) => xdr.ScVal.scvSymbol(s).toXDR("base64");
+    const str = (s: string) => nativeToScVal(s, { type: "string" }).toXDR("base64");
+    const u64 = (n: bigint) => nativeToScVal(n, { type: "u64" }).toXDR("base64");
+    const employerAddr = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    const employeeAddr = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB6T5";
+
+    const events = [
+      {
+        id: "ev-emp-new-1",
+        ledger: 100,
+        contractId: "CBUL4IENEPPYGJNYXAH52BEM2V7FPTTTZSVB6URPBEI7JVQIOYBV4PDQ",
+        topic: [sym("emp"), sym("new"), u64(1n)],
+        value: mapVal([
+          ["owner", nativeToScVal(employerAddr, { type: "string" })],
+          ["name", nativeToScVal("OnChain Corp", { type: "string" })],
+          ["jurisdiction", nativeToScVal("US-NY", { type: "string" })],
+        ]),
+      },
+      {
+        id: "ev-pay-fund-1",
+        ledger: 101,
+        contractId: "CBKJ6MTSSLPUWK5LGJDEJOYSA7U5U4HJLCEEZAXI323VTXDZLSC3HUP5",
+        topic: [sym("pay"), sym("fund"), str(employerAddr)],
+        value: mapVal([
+          ["amount", nativeToScVal(5_000_000_000n, { type: "i128" })],
+          ["new_deposited", nativeToScVal(5_000_000_000n, { type: "i128" })],
+        ]),
+      },
+      {
+        id: "ev-pay-stream-1",
+        ledger: 102,
+        contractId: "CBKJ6MTSSLPUWK5LGJDEJOYSA7U5U4HJLCEEZAXI323VTXDZLSC3HUP5",
+        topic: [sym("pay"), sym("stream"), u64(1n)],
+        value: mapVal([
+          ["employer", nativeToScVal(employerAddr, { type: "string" })],
+          ["employee", nativeToScVal(employeeAddr, { type: "string" })],
+          ["rate_per_second", nativeToScVal(1_000n, { type: "i128" })],
+          ["start_time", nativeToScVal(1_700_000_000n, { type: "u64" })],
+          ["end_time", nativeToScVal(1_700_001_000n, { type: "u64" })],
+          ["total_allocation", nativeToScVal(1_000_000n, { type: "i128" })],
+        ]),
+      },
+      {
+        id: "ev-pay-draw-1",
+        ledger: 103,
+        contractId: "CBKJ6MTSSLPUWK5LGJDEJOYSA7U5U4HJLCEEZAXI323VTXDZLSC3HUP5",
+        txHash: "abc123",
+        topic: [sym("pay"), sym("draw"), u64(1n)],
+        value: mapVal([
+          ["employee", nativeToScVal(employeeAddr, { type: "string" })],
+          ["requested_net", nativeToScVal(200_000n, { type: "i128" })],
+          ["payout", nativeToScVal(199_000n, { type: "i128" })],
+          ["fee", nativeToScVal(1_000n, { type: "i128" })],
+          ["total_net_withdrawn", nativeToScVal(200_000n, { type: "i128" })],
+        ]),
+      },
+      {
+        id: "ev-pay-reconcile-1",
+        ledger: 104,
+        contractId: "CBKJ6MTSSLPUWK5LGJDEJOYSA7U5U4HJLCEEZAXI323VTXDZLSC3HUP5",
+        txHash: "def456",
+        topic: [sym("pay"), sym("reconcile"), u64(1n)],
+        value: mapVal([
+          ["employee", nativeToScVal(employeeAddr, { type: "string" })],
+          ["final_net_paid", nativeToScVal(600_000n, { type: "i128" })],
+          ["tax_withheld", nativeToScVal(200_000n, { type: "i128" })],
+        ]),
+      },
+      {
+        id: "ev-pay-surplus-1",
+        ledger: 105,
+        contractId: "CBKJ6MTSSLPUWK5LGJDEJOYSA7U5U4HJLCEEZAXI323VTXDZLSC3HUP5",
+        topic: [sym("pay"), sym("surplus"), str(employerAddr)],
+        value: mapVal([
+          ["amount", nativeToScVal(1_000_000_000n, { type: "i128" })],
+          ["remaining_deposited", nativeToScVal(3_999_200_000n, { type: "i128" })],
+        ]),
+      },
+      {
+        id: "ev-pay-tax-1",
+        ledger: 106,
+        contractId: "CBKJ6MTSSLPUWK5LGJDEJOYSA7U5U4HJLCEEZAXI323VTXDZLSC3HUP5",
+        topic: [sym("pay"), sym("tax"), str(employerAddr)],
+        value: mapVal([
+          ["amount", nativeToScVal(200_000n, { type: "i128" })],
+          ["remaining_tax_withheld", nativeToScVal(0n, { type: "i128" })],
+        ]),
+      },
+    ];
+
+    const insertedFirst = srv.indexer.ingestEvents(events);
+    expect(insertedFirst).toBe(7);
+
+    // Re-ingesting identical events must be deduplicated
+    const insertedDup = srv.indexer.ingestEvents(events);
+    expect(insertedDup).toBe(0);
+
+    const emp = srv.store.getEmployerByOwner(employerAddr)!;
+    expect(emp.name).toBe("OnChain Corp");
+    expect(emp.reserved).toBe("0");
+    expect(emp.tax_withheld).toBe("0");
+    expect(emp.deposited).toBe("3999000000");
+
+    const stream = srv.store.getStream(1)!;
+    expect(stream.status).toBe("Reconciled");
+    expect(stream.net_withdrawn).toBe("800000");
+
+    expect(srv.store.listWithdrawals().length).toBe(1);
+    expect(srv.store.listReconciliations().length).toBe(1);
+  });
 });

@@ -16,7 +16,9 @@ export async function buildServer(
   overrides: Partial<AppConfig> = {},
 ): Promise<BuiltServer> {
   const config = loadConfig(overrides);
-  const store = new PayrollStore(config.dbPath);
+  const store = new PayrollStore(config.dbPath, {
+    seedDemo: !config.payrollTreasuryContractId,
+  });
   const indexer = new SorobanIndexer(store, config);
 
   const app = Fastify({ logger: false });

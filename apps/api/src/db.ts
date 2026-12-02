@@ -29,6 +29,7 @@ export interface StreamRow {
   net_withdrawn: string;
   tax_accounted: string;
   status: "Active" | "Reconciled" | "Cancelled";
+  cancelled_at: number | null;
   created_at: number;
 }
 
@@ -51,11 +52,13 @@ export interface ReconciliationRow {
   final_net_paid: string;
   tax_withheld: string;
   status: string;
+  tx_hash: string;
   created_at: number;
 }
 
 export interface ChainEventRow {
   id: number;
+  event_id: string | null;
   ledger: number;
   contract_id: string;
   event_type: string;
@@ -66,13 +69,15 @@ export interface ChainEventRow {
 export class PayrollStore {
   public readonly db: DatabaseSync;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options: { seedDemo?: boolean } = {}) {
     this.db = new DatabaseSync(dbPath);
     if (dbPath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
     }
     this.migrate();
-    this.seedDemoData();
+    if (options.seedDemo) {
+      this.seedDemoData();
+    }
   }
 
   private migrate(): void {
@@ -105,6 +110,7 @@ export class PayrollStore {
         net_withdrawn TEXT NOT NULL DEFAULT '0',
         tax_accounted TEXT NOT NULL DEFAULT '0',
         status TEXT NOT NULL DEFAULT 'Active',
+        cancelled_at INTEGER,
         created_at INTEGER NOT NULL
       );
 
@@ -127,11 +133,13 @@ export class PayrollStore {
         final_net_paid TEXT NOT NULL,
         tax_withheld TEXT NOT NULL,
         status TEXT NOT NULL,
+        tx_hash TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS chain_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_id TEXT UNIQUE,
         ledger INTEGER NOT NULL,
         contract_id TEXT NOT NULL,
         event_type TEXT NOT NULL,
@@ -144,6 +152,38 @@ export class PayrollStore {
         value TEXT NOT NULL
       );
     `);
+
+    // Safe migrations for pre-existing SQLite databases
+    for (const stmt of [
+      "ALTER TABLE streams ADD COLUMN cancelled_at INTEGER",
+      "ALTER TABLE reconciliations ADD COLUMN tx_hash TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE chain_events ADD COLUMN event_id TEXT",
+    ]) {
+      try {
+        this.db.exec(stmt);
+      } catch {
+        // Column already exists
+      }
+    }
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_chain_events_event_id ON chain_events(event_id)",
+    );
+  }
+
+  transaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback error if transaction already closed
+      }
+      throw err;
+    }
   }
 
   private seedDemoData(): void {
@@ -248,6 +288,12 @@ export class PayrollStore {
       .get(id) as unknown as EmployerRow | undefined;
   }
 
+  getEmployerByOwner(owner: string): EmployerRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM employers WHERE owner = ? ORDER BY id ASC LIMIT 1")
+      .get(owner) as unknown as EmployerRow | undefined;
+  }
+
   fundEmployer(id: number, amount: bigint): EmployerRow {
     const emp = this.getEmployer(id);
     if (!emp) throw new Error("Employer not found");
@@ -289,26 +335,316 @@ export class PayrollStore {
   }
 
   insertChainEvent(input: {
+    eventId?: string;
     ledger: number;
     contractId: string;
     eventType: string;
     payload: unknown;
-  }): ChainEventRow {
+  }): { row: ChainEventRow | null; inserted: boolean } {
     const now = Math.floor(Date.now() / 1000);
     const res = this.db
       .prepare(
-        "INSERT INTO chain_events (ledger, contract_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO chain_events (event_id, ledger, contract_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
       )
       .run(
+        input.eventId ?? null,
         input.ledger,
         input.contractId,
         input.eventType,
         JSON.stringify(input.payload),
         now,
       );
-    return this.db
+    if (res.changes === 0) {
+      return { row: null, inserted: false };
+    }
+    const row = this.db
       .prepare("SELECT * FROM chain_events WHERE id = ?")
       .get(Number(res.lastInsertRowid)) as unknown as ChainEventRow;
+    return { row, inserted: true };
+  }
+
+  private ensureEmployerByOwner(owner: string, timestamp: number): EmployerRow {
+    const existing = this.getEmployerByOwner(owner);
+    if (existing) return existing;
+    const res = this.db
+      .prepare(
+        `INSERT INTO employers (owner, name, jurisdiction, deposited, reserved, tax_withheld, active, created_at)
+         VALUES (?, ?, 'GLOBAL', '0', '0', '0', 1, ?)`,
+      )
+      .run(owner, `Employer ${owner.slice(0, 8)}`, timestamp);
+    return this.getEmployer(Number(res.lastInsertRowid))!;
+  }
+
+  projectEmployerRegistered(input: {
+    employerId: number;
+    owner: string;
+    name: string;
+    jurisdiction: string;
+    timestamp: number;
+  }): void {
+    const existing =
+      this.getEmployer(input.employerId) ?? this.getEmployerByOwner(input.owner);
+    if (existing) {
+      this.db
+        .prepare("UPDATE employers SET owner = ?, name = ?, jurisdiction = ?, active = 1 WHERE id = ?")
+        .run(input.owner, input.name, input.jurisdiction, existing.id);
+      return;
+    }
+    this.db
+      .prepare(
+        `INSERT INTO employers (id, owner, name, jurisdiction, deposited, reserved, tax_withheld, active, created_at)
+         VALUES (?, ?, ?, ?, '0', '0', '0', 1, ?)`,
+      )
+      .run(input.employerId, input.owner, input.name, input.jurisdiction, input.timestamp);
+  }
+
+  projectEmployerUpdated(input: {
+    employerId: number;
+    name: string;
+    jurisdiction: string;
+  }): void {
+    this.db
+      .prepare("UPDATE employers SET name = ?, jurisdiction = ? WHERE id = ?")
+      .run(input.name, input.jurisdiction, input.employerId);
+  }
+
+  projectEmployerStatus(input: { employerId: number; active: boolean }): void {
+    this.db
+      .prepare("UPDATE employers SET active = ? WHERE id = ?")
+      .run(input.active ? 1 : 0, input.employerId);
+  }
+
+  projectTreasuryFunded(input: {
+    employer: string;
+    newDeposited: string;
+    timestamp: number;
+  }): void {
+    const emp = this.ensureEmployerByOwner(input.employer, input.timestamp);
+    this.db
+      .prepare("UPDATE employers SET deposited = ? WHERE id = ?")
+      .run(input.newDeposited, emp.id);
+  }
+
+  projectSurplusWithdrawn(input: {
+    employer: string;
+    remainingDeposited: string;
+    timestamp: number;
+  }): void {
+    const emp = this.ensureEmployerByOwner(input.employer, input.timestamp);
+    this.db
+      .prepare("UPDATE employers SET deposited = ? WHERE id = ?")
+      .run(input.remainingDeposited, emp.id);
+  }
+
+  projectTaxRemitted(input: {
+    employer: string;
+    amount: string;
+    remainingTaxWithheld: string;
+    timestamp: number;
+  }): void {
+    const emp = this.ensureEmployerByOwner(input.employer, input.timestamp);
+    const nextDeposited = BigInt(emp.deposited) - BigInt(input.amount);
+    this.db
+      .prepare("UPDATE employers SET deposited = ?, tax_withheld = ? WHERE id = ?")
+      .run(
+        (nextDeposited > 0n ? nextDeposited : 0n).toString(),
+        input.remainingTaxWithheld,
+        emp.id,
+      );
+  }
+
+  projectStreamCreated(input: {
+    streamId: number;
+    employer: string;
+    employee: string;
+    ratePerSecond: string;
+    startTime: number;
+    endTime: number;
+    totalAllocation: string;
+    withholdingBps?: number;
+    ewaCapBps?: number;
+    timestamp: number;
+  }): void {
+    const emp = this.ensureEmployerByOwner(input.employer, input.timestamp);
+    const existing = this.getStream(input.streamId);
+    if (!existing) {
+      const nextReserved = (BigInt(emp.reserved) + BigInt(input.totalAllocation)).toString();
+      this.db
+        .prepare("UPDATE employers SET reserved = ? WHERE id = ?")
+        .run(nextReserved, emp.id);
+      this.db
+        .prepare(
+          `INSERT INTO streams
+           (id, employer_id, employer_address, employee_name, employee_country, employee_address, rate_per_second, start_time, end_time, withholding_bps, ewa_cap_bps, total_allocation, net_withdrawn, tax_accounted, status, created_at)
+           VALUES (?, ?, ?, ?, 'GLOBAL', ?, ?, ?, ?, ?, ?, ?, '0', '0', 'Active', ?)`,
+        )
+        .run(
+          input.streamId,
+          emp.id,
+          input.employer,
+          `Worker ${input.employee.slice(0, 8)}`,
+          input.employee,
+          input.ratePerSecond,
+          input.startTime,
+          input.endTime,
+          input.withholdingBps ?? 1500,
+          input.ewaCapBps ?? 8000,
+          input.totalAllocation,
+          input.timestamp,
+        );
+    }
+  }
+
+  projectWageWithdrawn(input: {
+    streamId: number;
+    employee: string;
+    requestedNet: string;
+    payout: string;
+    fee: string;
+    totalNetWithdrawn: string;
+    txHash: string;
+    timestamp: number;
+  }): void {
+    const stream = this.getStream(input.streamId);
+    if (stream) {
+      const draw = BigInt(input.requestedNet);
+      this.db
+        .prepare("UPDATE streams SET net_withdrawn = ? WHERE id = ?")
+        .run(input.totalNetWithdrawn, stream.id);
+      const emp = this.getEmployer(stream.employer_id);
+      if (emp) {
+        const nextDeposited = BigInt(emp.deposited) - draw;
+        const nextReserved = BigInt(emp.reserved) - draw;
+        this.db
+          .prepare("UPDATE employers SET deposited = ?, reserved = ? WHERE id = ?")
+          .run(
+            (nextDeposited > 0n ? nextDeposited : 0n).toString(),
+            (nextReserved > 0n ? nextReserved : 0n).toString(),
+            emp.id,
+          );
+      }
+    }
+    this.db
+      .prepare(
+        `INSERT INTO withdrawals (stream_id, employee_address, requested_net, payout, fee, tx_hash, mode, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'soroban', ?)`,
+      )
+      .run(
+        input.streamId,
+        input.employee,
+        input.requestedNet,
+        input.payout,
+        input.fee,
+        input.txHash,
+        input.timestamp,
+      );
+  }
+
+  projectStreamReconciled(input: {
+    streamId: number;
+    employee: string;
+    finalNetPaid: string;
+    taxWithheld: string;
+    txHash: string;
+    timestamp: number;
+  }): void {
+    const stream = this.getStream(input.streamId);
+    if (stream) {
+      const remainingReserved =
+        BigInt(stream.total_allocation) - BigInt(stream.net_withdrawn);
+      const nextNetWithdrawn =
+        BigInt(stream.net_withdrawn) + BigInt(input.finalNetPaid);
+      const emp = this.getEmployer(stream.employer_id);
+      if (emp) {
+        const nextDeposited = BigInt(emp.deposited) - BigInt(input.finalNetPaid);
+        const nextReserved = BigInt(emp.reserved) - remainingReserved;
+        const nextTax = BigInt(emp.tax_withheld) + BigInt(input.taxWithheld);
+        this.db
+          .prepare(
+            "UPDATE employers SET deposited = ?, reserved = ?, tax_withheld = ? WHERE id = ?",
+          )
+          .run(
+            (nextDeposited > 0n ? nextDeposited : 0n).toString(),
+            (nextReserved > 0n ? nextReserved : 0n).toString(),
+            nextTax.toString(),
+            emp.id,
+          );
+      }
+      this.db
+        .prepare(
+          "UPDATE streams SET net_withdrawn = ?, tax_accounted = ?, status = 'Reconciled' WHERE id = ?",
+        )
+        .run(nextNetWithdrawn.toString(), input.taxWithheld, stream.id);
+    }
+    this.db
+      .prepare(
+        `INSERT INTO reconciliations (stream_id, employee_address, final_net_paid, tax_withheld, status, tx_hash, created_at)
+         VALUES (?, ?, ?, ?, 'Reconciled', ?, ?)`,
+      )
+      .run(
+        input.streamId,
+        input.employee,
+        input.finalNetPaid,
+        input.taxWithheld,
+        input.txHash,
+        input.timestamp,
+      );
+  }
+
+  projectStreamCancelled(input: {
+    streamId: number;
+    employee: string;
+    finalNetPaid: string;
+    taxWithheld: string;
+    txHash: string;
+    timestamp: number;
+  }): void {
+    const stream = this.getStream(input.streamId);
+    if (stream) {
+      const remainingReserved =
+        BigInt(stream.total_allocation) - BigInt(stream.net_withdrawn);
+      const nextNetWithdrawn =
+        BigInt(stream.net_withdrawn) + BigInt(input.finalNetPaid);
+      const emp = this.getEmployer(stream.employer_id);
+      if (emp) {
+        const nextDeposited = BigInt(emp.deposited) - BigInt(input.finalNetPaid);
+        const nextReserved = BigInt(emp.reserved) - remainingReserved;
+        const nextTax = BigInt(emp.tax_withheld) + BigInt(input.taxWithheld);
+        this.db
+          .prepare(
+            "UPDATE employers SET deposited = ?, reserved = ?, tax_withheld = ? WHERE id = ?",
+          )
+          .run(
+            (nextDeposited > 0n ? nextDeposited : 0n).toString(),
+            (nextReserved > 0n ? nextReserved : 0n).toString(),
+            nextTax.toString(),
+            emp.id,
+          );
+      }
+      this.db
+        .prepare(
+          "UPDATE streams SET net_withdrawn = ?, tax_accounted = ?, status = 'Cancelled', cancelled_at = ? WHERE id = ?",
+        )
+        .run(
+          nextNetWithdrawn.toString(),
+          input.taxWithheld,
+          input.timestamp,
+          stream.id,
+        );
+    }
+    this.db
+      .prepare(
+        `INSERT INTO reconciliations (stream_id, employee_address, final_net_paid, tax_withheld, status, tx_hash, created_at)
+         VALUES (?, ?, ?, ?, 'Cancelled', ?, ?)`,
+      )
+      .run(
+        input.streamId,
+        input.employee,
+        input.finalNetPaid,
+        input.taxWithheld,
+        input.txHash,
+        input.timestamp,
+      );
   }
 
   getIndexerCursor(key: string): string | null {
