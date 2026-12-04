@@ -10,9 +10,7 @@ mod test;
 
 pub use errors::PayrollError;
 pub use math::compute_accrual;
-pub use types::{
-    AccrualSnapshot, Config, DataKey, EmployerTreasury, Stream, StreamStatus,
-};
+pub use types::{AccrualSnapshot, Config, DataKey, EmployerTreasury, Stream, StreamStatus};
 
 use soroban_sdk::{contract, contractimpl, token, Address, Env, IntoVal, Symbol};
 
@@ -423,7 +421,11 @@ impl PayrollTreasuryContract {
 
         if final_net > 0 {
             let token_client = token::Client::new(&env, &config.token);
-            token_client.transfer(&env.current_contract_address(), &stream.employee, &final_net);
+            token_client.transfer(
+                &env.current_contract_address(),
+                &stream.employee,
+                &final_net,
+            );
         }
 
         let remaining_reserved = stream.total_allocation - stream.net_withdrawn;
@@ -535,7 +537,9 @@ fn extend_instance(env: &Env) {
 }
 
 fn extend_persistent(env: &Env, key: &DataKey) {
-    env.storage()
-        .persistent()
-        .extend_ttl(key, PERSISTENT_LIFETIME_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+    env.storage().persistent().extend_ttl(
+        key,
+        PERSISTENT_LIFETIME_THRESHOLD,
+        PERSISTENT_BUMP_AMOUNT,
+    );
 }

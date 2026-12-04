@@ -15,7 +15,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32v1-none
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
       - name: Run contract unit tests
         run: cargo test
       - name: Build release WASM contracts
@@ -35,5 +38,6 @@ jobs:
           cache: "pnpm"
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @chronopay/sdk build
+      - run: pnpm typecheck
       - run: pnpm -r test
       - run: pnpm -r build

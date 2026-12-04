@@ -103,6 +103,11 @@ When `create_stream` is called, `total_allocation = rate_per_second * (end_time 
 
 ## Quickstart (Local Development)
 
+### Prerequisites
+* **Node.js** `>= 22.0.0` (`.nvmrc`) and **pnpm** `12.23.0` (`corepack enable`)
+* **Rust** (stable) with `rustup target add wasm32v1-none`
+* **Optional (Live Testnet):** `stellar-cli` and the [Freighter](https://www.freighter.app/) browser extension
+
 ### 1. Test & Build Soroban Contracts
 ```bash
 cargo test
@@ -119,6 +124,9 @@ pnpm -r build
 
 ### 3. Run API & Web Dashboard
 ```bash
+# Optional: copy .env.example to .env for Live Testnet mode (omit for local Sandbox mode)
+cp .env.example .env
+
 # Terminal 1 — Payroll API & XDR Indexer (http://localhost:4020)
 pnpm dev:api
 
@@ -130,6 +138,12 @@ pnpm dev:web
 ```bash
 docker compose up --build -d
 ```
+
+---
+
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, commit conventions, and pre-PR checks, and review our [Code of Conduct](CODE_OF_CONDUCT.md) and [Security Policy](SECURITY.md).
 
 ---
 

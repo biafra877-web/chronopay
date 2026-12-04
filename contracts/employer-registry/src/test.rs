@@ -53,7 +53,9 @@ fn test_double_init_and_status_auth() {
         &String::from_str(&env, "https://nova.example"),
     );
 
-    assert!(client.try_set_employer_status(&stranger, &id, &false).is_err());
+    assert!(client
+        .try_set_employer_status(&stranger, &id, &false)
+        .is_err());
     client.set_employer_status(&admin, &id, &false);
     assert!(!client.is_active(&id));
     assert!(!client.is_owner_active(&owner));

@@ -43,12 +43,7 @@ pub fn emit_employer_registered(
     .publish(env);
 }
 
-pub fn emit_employer_updated(
-    env: &Env,
-    employer_id: u64,
-    name: &String,
-    jurisdiction: &String,
-) {
+pub fn emit_employer_updated(env: &Env, employer_id: u64, name: &String, jurisdiction: &String) {
     EmployerUpdated {
         employer_id,
         name: name.clone(),

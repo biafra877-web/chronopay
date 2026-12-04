@@ -80,7 +80,10 @@ fn test_continuous_accrual_ewa_cap_solvency_and_reconciliation() {
     assert_eq!(h.client.stream_count(), 1);
 
     // Solvency guard: cannot withdraw reserved funds (free surplus = 9_000_000)
-    assert!(h.client.try_withdraw_surplus(&h.employer, &9_500_000).is_err());
+    assert!(h
+        .client
+        .try_withdraw_surplus(&h.employer, &9_500_000)
+        .is_err());
 
     // Advance 500s (50% of period):
     // gross = 500_000, tax = 100_000, net = 400_000, unlocked (80%) = 320_000
@@ -120,7 +123,10 @@ fn test_continuous_accrual_ewa_cap_solvency_and_reconciliation() {
     assert_eq!(treasury.deposited, 9_200_000);
 
     // Solvency guard: cannot withdraw tax_withheld (200_000) as surplus
-    assert!(h.client.try_withdraw_surplus(&h.employer, &9_000_001).is_err());
+    assert!(h
+        .client
+        .try_withdraw_surplus(&h.employer, &9_000_001)
+        .is_err());
 
     // Surplus withdrawal of free balance (9_000_000) now succeeds
     h.client.withdraw_surplus(&h.employer, &9_000_000);
@@ -204,7 +210,13 @@ fn test_linked_employer_registry_pause_and_update_config() {
 
     let cid = env.register(PayrollTreasuryContract, ());
     let client = PayrollTreasuryContractClient::new(&env, &cid);
-    client.initialize(&admin, &token_addr, &fee_collector, &50, &Some(reg_id.clone()));
+    client.initialize(
+        &admin,
+        &token_addr,
+        &fee_collector,
+        &50,
+        &Some(reg_id.clone()),
+    );
 
     // Unregistered / inactive employer cannot fund
     assert!(client.try_fund_treasury(&employer, &1_000_000).is_err());
