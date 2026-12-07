@@ -28,6 +28,8 @@ pub struct StreamCreated {
     pub rate_per_second: i128,
     pub start_time: u64,
     pub end_time: u64,
+    pub withholding_bps: u32,
+    pub ewa_cap_bps: u32,
     pub total_allocation: i128,
 }
 
@@ -118,6 +120,8 @@ pub fn emit_stream_created(
     rate_per_second: i128,
     start_time: u64,
     end_time: u64,
+    withholding_bps: u32,
+    ewa_cap_bps: u32,
     total_allocation: i128,
 ) {
     StreamCreated {
@@ -127,6 +131,8 @@ pub fn emit_stream_created(
         rate_per_second,
         start_time,
         end_time,
+        withholding_bps,
+        ewa_cap_bps,
         total_allocation,
     }
     .publish(env);

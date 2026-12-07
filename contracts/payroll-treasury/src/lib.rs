@@ -258,6 +258,8 @@ impl PayrollTreasuryContract {
             rate_per_second,
             start_time,
             end_time,
+            withholding_bps,
+            ewa_cap_bps,
             total_allocation,
         );
         Ok(stream_id)
