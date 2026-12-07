@@ -85,7 +85,7 @@ When `create_stream` is called, `total_allocation = rate_per_second * (end_time 
 
 * **Live Soroban Mode:** When `PAYROLL_TREASURY_CONTRACT_ID` is set (loaded automatically from `.env` by `@chronopay/api`), the backend runs the `soroban-rpc` event indexer (projecting `emp:*` and `pay:*` events into SQLite) and the dashboard signs transactions via **Freighter** (`/api/tx/prepare-*` → Freighter → `/api/tx/submit`).
 * **Sandbox Mode:** When `PAYROLL_TREASURY_CONTRACT_ID` is unset (or `SEED_DEMO_DATA=true`), the API seeds local demo streams for offline testing.
-* **Key Env Vars:** `TOKEN_SYMBOL` (`XLM` or `USDC`), `CORS_ORIGIN`, `SEED_DEMO_DATA`, and `AUTH_REQUIRED` (enforces Ed25519 wallet challenge auth via `/api/auth/challenge` + `/api/auth/verify`).
+* **Key Env Vars:** `TOKEN_SYMBOL` (`XLM` or `USDC`), `CORS_ORIGIN`, `SEED_DEMO_DATA`, `AUTH_REQUIRED` (enforces Ed25519 wallet challenge auth via `/api/auth/challenge` + `/api/auth/verify`), and `SESSION_SECRET` (HMAC key for session tokens; set a persistent secret in production).
 
 ---
 
