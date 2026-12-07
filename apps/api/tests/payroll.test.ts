@@ -321,10 +321,25 @@ describe("ChronoPay API & XDR Indexer", () => {
     });
     expect(fundForbidden.statusCode).toBe(403);
 
-    // Zod validation on /api/tx/prepare-withdraw & /api/tx/submit
+    // Unauthenticated compliance export & tx prepare must be rejected with 401
+    const unauthCompliance = await app.inject({
+      method: "GET",
+      url: "/api/compliance/export?format=json",
+    });
+    expect(unauthCompliance.statusCode).toBe(401);
+
+    const unauthPrepare = await app.inject({
+      method: "POST",
+      url: "/api/tx/prepare-withdraw",
+      payload: { employee: kp.publicKey(), streamId: 1 },
+    });
+    expect(unauthPrepare.statusCode).toBe(401);
+
+    // Zod validation on /api/tx/prepare-withdraw & /api/tx/submit (with auth)
     const badPrepare = await app.inject({
       method: "POST",
       url: "/api/tx/prepare-withdraw",
+      headers: { authorization: `Bearer ${token}` },
       payload: { employee: "x", streamId: -1 },
     });
     expect(badPrepare.statusCode).toBe(400);
@@ -332,8 +347,129 @@ describe("ChronoPay API & XDR Indexer", () => {
     const badSubmit = await app.inject({
       method: "POST",
       url: "/api/tx/submit",
+      headers: { authorization: `Bearer ${token}` },
       payload: {},
     });
     expect(badSubmit.statusCode).toBe(400);
+  });
+
+  it("blocks sandbox mutations in live-only mode and preserves chain_employer_id, stream bps, and metadata", async () => {
+    srv = await buildServer({
+      dbPath: ":memory:",
+      payrollTreasuryContractId: "CBKJ6MTSSLPUWK5LGJDEJOYSA7U5U4HJLCEEZAXI323VTXDZLSC3HUP5",
+      employerRegistryContractId: "CBUL4IENEPPYGJNYXAH52BEM2V7FPTTTZSVB6URPBEI7JVQIOYBV4PDQ",
+      seedDemo: false,
+    });
+    const { app, store, indexer } = srv;
+
+    // 1. Sandbox mutations are disabled in live-only mode
+    const blocked = await app.inject({
+      method: "POST",
+      url: "/api/employers",
+      payload: {
+        owner: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        name: "Blocked",
+        jurisdiction: "US",
+      },
+    });
+    expect(blocked.statusCode).toBe(403);
+    expect(blocked.json().error).toBe("sandbox_mutations_disabled_in_live_mode");
+
+    // 2. pay:fund indexed BEFORE emp:new preserves chain_employer_id for emp:upd / emp:status
+    const mapVal = (entries: Array<[string, xdr.ScVal]>) =>
+      xdr.ScVal.scvMap(
+        entries.map(
+          ([k, v]) => new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(k), val: v }),
+        ),
+      ).toXDR("base64");
+    const sym = (s: string) => xdr.ScVal.scvSymbol(s).toXDR("base64");
+    const str = (s: string) => nativeToScVal(s, { type: "string" }).toXDR("base64");
+    const u64 = (n: bigint) => nativeToScVal(n, { type: "u64" }).toXDR("base64");
+    const employerAddr = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    const employeeAddr = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB6T5";
+
+    store.savePendingStreamMetadata({
+      employerAddress: employerAddr,
+      employeeAddress: employeeAddr,
+      employeeName: "Ada Lovelace",
+      employeeCountry: "GB",
+      withholdingBps: 2200,
+      ewaCapBps: 7000,
+    });
+
+    indexer.ingestEvents([
+      {
+        id: "ev-fund-first",
+        ledger: 200,
+        contractId: "CBKJ6MTSSLPUWK5LGJDEJOYSA7U5U4HJLCEEZAXI323VTXDZLSC3HUP5",
+        topic: [sym("pay"), sym("fund"), str(employerAddr)],
+        value: mapVal([
+          ["amount", nativeToScVal(9_000_000_000n, { type: "i128" })],
+          ["new_deposited", nativeToScVal(9_000_000_000n, { type: "i128" })],
+        ]),
+      },
+      {
+        id: "ev-emp-new-second",
+        ledger: 201,
+        contractId: "CBUL4IENEPPYGJNYXAH52BEM2V7FPTTTZSVB6URPBEI7JVQIOYBV4PDQ",
+        topic: [sym("emp"), sym("new"), u64(42n)],
+        value: mapVal([
+          ["owner", nativeToScVal(employerAddr, { type: "string" })],
+          ["name", nativeToScVal("Analytical Engines Ltd", { type: "string" })],
+          ["jurisdiction", nativeToScVal("UK", { type: "string" })],
+        ]),
+      },
+      {
+        id: "ev-emp-upd-42",
+        ledger: 202,
+        contractId: "CBUL4IENEPPYGJNYXAH52BEM2V7FPTTTZSVB6URPBEI7JVQIOYBV4PDQ",
+        topic: [sym("emp"), sym("upd"), u64(42n)],
+        value: mapVal([
+          ["name", nativeToScVal("Analytical Engines PLC", { type: "string" })],
+          ["jurisdiction", nativeToScVal("UK-LON", { type: "string" })],
+        ]),
+      },
+      {
+        id: "ev-emp-status-42",
+        ledger: 203,
+        contractId: "CBUL4IENEPPYGJNYXAH52BEM2V7FPTTTZSVB6URPBEI7JVQIOYBV4PDQ",
+        topic: [sym("emp"), sym("status"), u64(42n)],
+        value: mapVal([["active", nativeToScVal(false, { type: "bool" })]]),
+      },
+      {
+        id: "ev-stream-with-bps",
+        ledger: 204,
+        contractId: "CBKJ6MTSSLPUWK5LGJDEJOYSA7U5U4HJLCEEZAXI323VTXDZLSC3HUP5",
+        topic: [sym("pay"), sym("stream"), u64(7n)],
+        value: mapVal([
+          ["employer", nativeToScVal(employerAddr, { type: "string" })],
+          ["employee", nativeToScVal(employeeAddr, { type: "string" })],
+          ["rate_per_second", nativeToScVal(1_000n, { type: "i128" })],
+          ["start_time", nativeToScVal(1_700_000_000n, { type: "u64" })],
+          ["end_time", nativeToScVal(1_700_001_000n, { type: "u64" })],
+          ["withholding_bps", nativeToScVal(2500, { type: "u32" })],
+          ["ewa_cap_bps", nativeToScVal(6500, { type: "u32" })],
+          ["total_allocation", nativeToScVal(1_000_000n, { type: "i128" })],
+        ]),
+      },
+    ]);
+
+    const emp = store.getEmployerByChainId(42)!;
+    expect(emp).toBeDefined();
+    expect(emp.name).toBe("Analytical Engines PLC");
+    expect(emp.jurisdiction).toBe("UK-LON");
+    expect(emp.active).toBe(0);
+    expect(emp.deposited).toBe("9000000000");
+
+    const stream = store.getStream(7)!;
+    expect(stream.employee_name).toBe("Ada Lovelace");
+    expect(stream.employee_country).toBe("GB");
+    expect(stream.withholding_bps).toBe(2500);
+    expect(stream.ewa_cap_bps).toBe(6500);
+
+    // 3. Concurrent pollOnce() calls coalesce cleanly
+    const [p1, p2] = await Promise.all([indexer.pollOnce(), indexer.pollOnce()]);
+    expect(p1).toBe(0);
+    expect(p2).toBe(0);
   });
 });

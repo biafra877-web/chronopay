@@ -22,8 +22,14 @@ export function createChallenge(address: string): {
   if (!StrKey.isValidEd25519PublicKey(address)) {
     throw new Error("Invalid Stellar Ed25519 public key");
   }
+  const now = Date.now();
+  for (const [k, entry] of challenges.entries()) {
+    if (now > entry.expiresAt) {
+      challenges.delete(k);
+    }
+  }
   const nonce = crypto.randomBytes(16).toString("hex");
-  const expiresAt = Date.now() + CHALLENGE_TTL_MS;
+  const expiresAt = now + CHALLENGE_TTL_MS;
   const message = `ChronoPay Auth\nAddress: ${address}\nNonce: ${nonce}\nExpires: ${new Date(expiresAt).toISOString()}`;
   challenges.set(nonce, { address, message, expiresAt });
   return { address, nonce, message, expiresAt };

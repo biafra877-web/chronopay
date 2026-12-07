@@ -13,6 +13,8 @@ import {
   buildReconcileStreamTx,
   buildRegisterEmployerTx,
   buildRemitTaxTx,
+  buildSetEmployerStatusTx,
+  buildUpdateEmployerTx,
   buildWithdrawEarnedTx,
   buildWithdrawSurplusTx,
   submitSignedTx,
@@ -76,6 +78,20 @@ const PrepareRegisterEmployerSchema = z.object({
   metadataUri: z.string().max(256).default(""),
 });
 
+const PrepareUpdateEmployerSchema = z.object({
+  owner: z.string().min(4),
+  employerId: z.number().int().positive(),
+  name: z.string().min(2).max(80),
+  jurisdiction: z.string().min(2).max(20),
+  metadataUri: z.string().max(256).default(""),
+});
+
+const PrepareSetEmployerStatusSchema = z.object({
+  caller: z.string().min(4),
+  employerId: z.number().int().positive(),
+  active: z.boolean(),
+});
+
 const PrepareFundSchema = z.object({
   employer: z.string().min(4),
   amountStroops: z.string().regex(/^\d+$/),
@@ -90,6 +106,8 @@ const PrepareRemitTaxSchema = z.object({
 const PrepareCreateStreamSchema = z.object({
   employer: z.string().min(4),
   employee: z.string().min(4),
+  employeeName: z.string().min(1).max(80).optional(),
+  employeeCountry: z.string().min(1).max(10).optional(),
   monthlyUsdc: z.number().positive().max(1_000_000),
   periodDays: z.number().int().min(1).max(90).default(30),
   withholdingBps: z.number().int().min(0).max(5000).default(1500),
@@ -116,6 +134,10 @@ const PrepareCancelSchema = z.object({
 const SubmitTxSchema = z.object({
   signedXdr: z.string().min(16),
 });
+
+function isLiveOnlyMode(config: AppConfig): boolean {
+  return Boolean(config.payrollTreasuryContractId) && !config.seedDemo;
+}
 
 function freeSurplus(emp: EmployerRow): bigint {
   return (
@@ -243,6 +265,9 @@ export function registerPayrollRoutes(
   }));
 
   app.post("/api/employers", async (request, reply) => {
+    if (isLiveOnlyMode(config)) {
+      return reply.code(403).send({ error: "sandbox_mutations_disabled_in_live_mode" });
+    }
     const authAddr = requireWalletAuth(request, reply, config);
     if (reply.sent) return;
     const parsed = RegisterEmployerSchema.safeParse(request.body);
@@ -276,6 +301,9 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/employers/:id/fund", async (request, reply) => {
+    if (isLiveOnlyMode(config)) {
+      return reply.code(403).send({ error: "sandbox_mutations_disabled_in_live_mode" });
+    }
     const authAddr = requireWalletAuth(request, reply, config);
     if (reply.sent) return;
     const id = Number((request.params as { id: string }).id);
@@ -303,6 +331,9 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/employers/:id/withdraw-surplus", async (request, reply) => {
+    if (isLiveOnlyMode(config)) {
+      return reply.code(403).send({ error: "sandbox_mutations_disabled_in_live_mode" });
+    }
     const authAddr = requireWalletAuth(request, reply, config);
     if (reply.sent) return;
     const id = Number((request.params as { id: string }).id);
@@ -343,6 +374,9 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/employers/:id/remit-tax", async (request, reply) => {
+    if (isLiveOnlyMode(config)) {
+      return reply.code(403).send({ error: "sandbox_mutations_disabled_in_live_mode" });
+    }
     const authAddr = requireWalletAuth(request, reply, config);
     if (reply.sent) return;
     const id = Number((request.params as { id: string }).id);
@@ -401,6 +435,9 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/streams", async (request, reply) => {
+    if (isLiveOnlyMode(config)) {
+      return reply.code(403).send({ error: "sandbox_mutations_disabled_in_live_mode" });
+    }
     const authAddr = requireWalletAuth(request, reply, config);
     if (reply.sent) return;
     const parsed = CreateStreamSchema.safeParse(request.body);
@@ -471,6 +508,9 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/streams/:id/withdraw", async (request, reply) => {
+    if (isLiveOnlyMode(config)) {
+      return reply.code(403).send({ error: "sandbox_mutations_disabled_in_live_mode" });
+    }
     const authAddr = requireWalletAuth(request, reply, config);
     if (reply.sent) return;
     const id = Number((request.params as { id: string }).id);
@@ -569,6 +609,9 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/streams/:id/reconcile", async (request, reply) => {
+    if (isLiveOnlyMode(config)) {
+      return reply.code(403).send({ error: "sandbox_mutations_disabled_in_live_mode" });
+    }
     const authAddr = requireWalletAuth(request, reply, config);
     if (reply.sent) return;
     const id = Number((request.params as { id: string }).id);
@@ -666,6 +709,9 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/streams/:id/cancel", async (request, reply) => {
+    if (isLiveOnlyMode(config)) {
+      return reply.code(403).send({ error: "sandbox_mutations_disabled_in_live_mode" });
+    }
     const authAddr = requireWalletAuth(request, reply, config);
     if (reply.sent) return;
     const id = Number((request.params as { id: string }).id);
@@ -748,6 +794,8 @@ export function registerPayrollRoutes(
   });
 
   app.get("/api/compliance/export", async (request, reply) => {
+    requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     const query = request.query as { format?: string };
     const format = (query.format ?? "json").toLowerCase();
     const now = Math.floor(Date.now() / 1000);
@@ -792,12 +840,17 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/tx/prepare-register-employer", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     if (!config.employerRegistryContractId) {
       return reply.code(400).send({ error: "EMPLOYER_REGISTRY_CONTRACT_ID not configured" });
     }
     const parsed = PrepareRegisterEmployerSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
     const d = parsed.data;
+    if (authAddr && authAddr !== d.owner) {
+      return reply.code(403).send({ error: "forbidden_owner_mismatch" });
+    }
     const { xdr } = await buildRegisterEmployerTx({
       rpcUrl: config.sorobanRpcUrl,
       networkPassphrase: config.networkPassphrase,
@@ -810,12 +863,65 @@ export function registerPayrollRoutes(
     return { xdr, networkPassphrase: config.networkPassphrase };
   });
 
+  app.post("/api/tx/prepare-update-employer", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    if (!config.employerRegistryContractId) {
+      return reply.code(400).send({ error: "EMPLOYER_REGISTRY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareUpdateEmployerSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const d = parsed.data;
+    if (authAddr && authAddr !== d.owner) {
+      return reply.code(403).send({ error: "forbidden_owner_mismatch" });
+    }
+    const { xdr } = await buildUpdateEmployerTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      registryContractId: config.employerRegistryContractId,
+      owner: d.owner,
+      employerId: d.employerId,
+      name: d.name,
+      jurisdiction: d.jurisdiction,
+      metadataUri: d.metadataUri,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
+  app.post("/api/tx/prepare-set-employer-status", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    if (!config.employerRegistryContractId) {
+      return reply.code(400).send({ error: "EMPLOYER_REGISTRY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareSetEmployerStatusSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const d = parsed.data;
+    if (authAddr && authAddr !== d.caller) {
+      return reply.code(403).send({ error: "forbidden_caller_mismatch" });
+    }
+    const { xdr } = await buildSetEmployerStatusTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      registryContractId: config.employerRegistryContractId,
+      caller: d.caller,
+      employerId: d.employerId,
+      active: d.active,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
   app.post("/api/tx/prepare-fund", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     if (!config.payrollTreasuryContractId) {
       return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
     }
     const parsed = PrepareFundSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    if (authAddr && authAddr !== parsed.data.employer) {
+      return reply.code(403).send({ error: "forbidden_employer_mismatch" });
+    }
     const { xdr } = await buildFundTreasuryTx({
       rpcUrl: config.sorobanRpcUrl,
       networkPassphrase: config.networkPassphrase,
@@ -827,11 +933,16 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/tx/prepare-withdraw-surplus", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     if (!config.payrollTreasuryContractId) {
       return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
     }
     const parsed = PrepareFundSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    if (authAddr && authAddr !== parsed.data.employer) {
+      return reply.code(403).send({ error: "forbidden_employer_mismatch" });
+    }
     const { xdr } = await buildWithdrawSurplusTx({
       rpcUrl: config.sorobanRpcUrl,
       networkPassphrase: config.networkPassphrase,
@@ -843,11 +954,16 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/tx/prepare-remit-tax", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     if (!config.payrollTreasuryContractId) {
       return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
     }
     const parsed = PrepareRemitTaxSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    if (authAddr && authAddr !== parsed.data.employer) {
+      return reply.code(403).send({ error: "forbidden_employer_mismatch" });
+    }
     const { xdr } = await buildRemitTaxTx({
       rpcUrl: config.sorobanRpcUrl,
       networkPassphrase: config.networkPassphrase,
@@ -860,12 +976,27 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/tx/prepare-create-stream", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     if (!config.payrollTreasuryContractId) {
       return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
     }
     const parsed = PrepareCreateStreamSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
     const d = parsed.data;
+    if (authAddr && authAddr !== d.employer) {
+      return reply.code(403).send({ error: "forbidden_employer_mismatch" });
+    }
+    if (d.employeeName || d.employeeCountry) {
+      store.savePendingStreamMetadata({
+        employerAddress: d.employer,
+        employeeAddress: d.employee,
+        employeeName: d.employeeName ?? `Worker ${d.employee.slice(0, 8)}`,
+        employeeCountry: d.employeeCountry ?? "GLOBAL",
+        withholdingBps: d.withholdingBps,
+        ewaCapBps: d.ewaCapBps,
+      });
+    }
     const now = Math.floor(Date.now() / 1000);
     const startTime = now + d.startOffsetSecs;
     const endTime = startTime + d.periodDays * 86_400;
@@ -886,12 +1017,17 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/tx/prepare-withdraw", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     if (!config.payrollTreasuryContractId) {
       return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
     }
     const parsed = PrepareWithdrawSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
     const body = parsed.data;
+    if (authAddr && authAddr !== body.employee) {
+      return reply.code(403).send({ error: "forbidden_employee_mismatch" });
+    }
     const { xdr } = await buildWithdrawEarnedTx({
       rpcUrl: config.sorobanRpcUrl,
       networkPassphrase: config.networkPassphrase,
@@ -904,11 +1040,16 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/tx/prepare-reconcile", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     if (!config.payrollTreasuryContractId) {
       return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
     }
     const parsed = PrepareReconcileSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    if (authAddr && authAddr !== parsed.data.caller) {
+      return reply.code(403).send({ error: "forbidden_caller_mismatch" });
+    }
     const { xdr } = await buildReconcileStreamTx({
       rpcUrl: config.sorobanRpcUrl,
       networkPassphrase: config.networkPassphrase,
@@ -920,11 +1061,16 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/tx/prepare-cancel", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     if (!config.payrollTreasuryContractId) {
       return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
     }
     const parsed = PrepareCancelSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    if (authAddr && authAddr !== parsed.data.employer) {
+      return reply.code(403).send({ error: "forbidden_employer_mismatch" });
+    }
     const { xdr } = await buildCancelStreamTx({
       rpcUrl: config.sorobanRpcUrl,
       networkPassphrase: config.networkPassphrase,
@@ -936,6 +1082,8 @@ export function registerPayrollRoutes(
   });
 
   app.post("/api/tx/submit", async (request, reply) => {
+    requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
     const parsed = SubmitTxSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
     const result = await submitSignedTx({
