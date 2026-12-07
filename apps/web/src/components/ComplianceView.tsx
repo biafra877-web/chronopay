@@ -13,10 +13,25 @@ export function ComplianceView({
   tokenSymbol,
 }: ComplianceViewProps) {
   const [previewJson, setPreviewJson] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   const handleLoadJson = async () => {
-    const data = await api.getComplianceJson();
-    setPreviewJson(JSON.stringify(data, null, 2));
+    try {
+      setError(null);
+      const data = await api.getComplianceJson();
+      setPreviewJson(JSON.stringify(data, null, 2));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load compliance report");
+    }
+  };
+
+  const handleDownload = async (format: "csv" | "json") => {
+    try {
+      setError(null);
+      await api.downloadComplianceFile(format);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to download ${format.toUpperCase()} export`);
+    }
   };
 
   return (
@@ -31,31 +46,38 @@ export function ComplianceView({
           </p>
         </div>
         <div className="flex flex-wrap gap-3">
-          <a
-            href="/api/compliance/export?format=csv"
-            download="chronopay-compliance.csv"
+          <button
+            type="button"
+            onClick={() => void handleDownload("csv")}
             className="inline-flex items-center gap-2 rounded-lg bg-cyan-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
           >
             <FileSpreadsheet className="h-4 w-4" />
             Download CSV Ledger
-          </a>
+          </button>
           <button
-            onClick={handleLoadJson}
+            type="button"
+            onClick={() => void handleLoadJson()}
             className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-700"
           >
             <FileJson className="h-4 w-4 text-cyan-400" />
             Preview JSON Audit Report
           </button>
-          <a
-            href="/api/compliance/export?format=json"
-            download="chronopay-compliance.json"
+          <button
+            type="button"
+            onClick={() => void handleDownload("json")}
             className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2.5 text-xs text-slate-300 hover:bg-slate-800"
           >
             <Download className="h-4 w-4" />
             JSON
-          </a>
+          </button>
         </div>
       </div>
+
+      {error && (
+        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+          {error}
+        </div>
+      )}
 
       {previewJson && (
         <pre className="max-h-80 overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-4 text-xs text-emerald-300">

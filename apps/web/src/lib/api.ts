@@ -1,5 +1,6 @@
 export interface Employer {
   id: number;
+  chain_employer_id?: number | null;
   owner: string;
   name: string;
   jurisdiction: string;
@@ -91,11 +92,35 @@ export interface DashboardStats {
   };
 }
 
+const AUTH_TOKEN_KEY = "chronopay_auth_token";
+
+export function getAuthToken(): string | null {
+  try {
+    return window.sessionStorage.getItem(AUTH_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthToken(token: string | null): void {
+  try {
+    if (token) {
+      window.sessionStorage.setItem(AUTH_TOKEN_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(AUTH_TOKEN_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const token = getAuthToken();
   const res = await fetch(url, {
     ...init,
     headers: {
       "content-type": "application/json",
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
       ...(init?.headers ?? {}),
     },
   });
@@ -107,6 +132,16 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  authChallenge: (address: string) =>
+    requestJson<{ address: string; nonce: string; message: string; expiresAt: number }>(
+      "/api/auth/challenge",
+      { method: "POST", body: JSON.stringify({ address }) },
+    ),
+  authVerify: (payload: { address: string; nonce: string; signatureBase64: string }) =>
+    requestJson<{ token: string; address: string; expiresAt: number }>(
+      "/api/auth/verify",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
   getStats: () => requestJson<DashboardStats>("/api/stats"),
   getEmployers: () => requestJson<{ employers: Employer[] }>("/api/employers"),
   registerEmployer: (payload: { owner: string; name: string; jurisdiction: string }) =>
@@ -166,6 +201,25 @@ export const api = {
     requestJson<{ summary: Record<string, unknown>; records: unknown[] }>(
       "/api/compliance/export?format=json",
     ),
+  downloadComplianceFile: async (format: "csv" | "json") => {
+    const token = getAuthToken();
+    const res = await fetch(`/api/compliance/export?format=${format}`, {
+      headers: token ? { authorization: `Bearer ${token}` } : undefined,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: res.statusText }));
+      throw new Error(err.error ? JSON.stringify(err.error) : res.statusText);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `chronopay-compliance.${format}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
   getWithdrawals: () => requestJson<{ withdrawals: Withdrawal[] }>("/api/withdrawals"),
   getReconciliations: () =>
     requestJson<{ reconciliations: Reconciliation[] }>("/api/reconciliations"),
@@ -178,6 +232,26 @@ export const api = {
   }) =>
     requestJson<{ xdr: string; networkPassphrase: string }>(
       "/api/tx/prepare-register-employer",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  prepareUpdateEmployer: (payload: {
+    owner: string;
+    employerId: number;
+    name: string;
+    jurisdiction: string;
+    metadataUri?: string;
+  }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-update-employer",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  prepareSetEmployerStatus: (payload: {
+    caller: string;
+    employerId: number;
+    active: boolean;
+  }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-set-employer-status",
       { method: "POST", body: JSON.stringify(payload) },
     ),
   prepareFund: (payload: { employer: string; amountStroops: string }) =>
@@ -202,6 +276,8 @@ export const api = {
   prepareCreateStream: (payload: {
     employer: string;
     employee: string;
+    employeeName?: string;
+    employeeCountry?: string;
     monthlyUsdc: number;
     periodDays: number;
     withholdingBps: number;

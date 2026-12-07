@@ -32,7 +32,7 @@ export function EmployeePortal({
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [customUsdc, setCustomUsdc] = useState("");
   const [busy, setBusy] = useState(false);
-  const [receipt, setReceipt] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<{ text: string; type: "success" | "error" } | null>(null);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -71,10 +71,14 @@ export function EmployeePortal({
     setBusy(true);
     setReceipt(null);
     try {
-      const requested =
-        !useMax && customUsdc.trim()
-          ? String(Math.round(Number(customUsdc) * Number(STROOPS_PER_USDC)))
-          : undefined;
+      let requested: string | undefined;
+      if (!useMax) {
+        const num = Number(customUsdc);
+        if (!Number.isFinite(num) || num <= 0) {
+          throw new Error("Enter a valid withdrawal amount greater than 0.");
+        }
+        requested = String(Math.round(num * Number(STROOPS_PER_USDC)));
+      }
       if (mode === "soroban-rpc") {
         if (!wallet || wallet.source !== "freighter") {
           throw new Error("Connect your Freighter wallet to sign live Soroban withdrawals.");
@@ -84,20 +88,27 @@ export function EmployeePortal({
           streamId: stream.id,
           requestedNetStroops: requested,
         });
-        const signedXdr = await signSorobanTransaction(xdr, networkPassphrase);
+        const signedXdr = await signSorobanTransaction(xdr, networkPassphrase, wallet.address);
         const res = await api.submitTx(signedXdr);
         setCustomUsdc("");
-        setReceipt(`Soroban withdrawal ${res.status} | tx: ${res.hash.slice(0, 18)}...`);
+        setReceipt({
+          text: `Soroban withdrawal ${res.status} | tx: ${res.hash.slice(0, 18)}...`,
+          type: "success",
+        });
       } else {
         const res = await api.withdrawEarned(stream.id, requested);
         setCustomUsdc("");
-        setReceipt(
-          `Settled ${formatTokenAmount(res.withdrawal.payout, tokenSymbol, 4)} to ${stream.employee_name} (fee: ${formatTokenAmount(res.withdrawal.fee, tokenSymbol, 4)}) | tx: ${res.withdrawal.tx_hash.slice(0, 18)}...`,
-        );
+        setReceipt({
+          text: `Settled ${formatTokenAmount(res.withdrawal.payout, tokenSymbol, 4)} to ${stream.employee_name} (fee: ${formatTokenAmount(res.withdrawal.fee, tokenSymbol, 4)}) | tx: ${res.withdrawal.tx_hash.slice(0, 18)}...`,
+          type: "success",
+        });
       }
       await onWithdrawn();
     } catch (e) {
-      setReceipt(e instanceof Error ? e.message : "Withdrawal failed");
+      setReceipt({
+        text: e instanceof Error ? e.message : "Withdrawal failed",
+        type: "error",
+      });
     } finally {
       setBusy(false);
     }
@@ -235,9 +246,15 @@ export function EmployeePortal({
         )}
 
         {receipt && (
-          <div className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-300">
+          <div
+            className={`flex items-start gap-2 rounded-lg border p-3 text-xs ${
+              receipt.type === "error"
+                ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+            }`}
+          >
             <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-            <span className="break-all">{receipt}</span>
+            <span className="break-all">{receipt.text}</span>
           </div>
         )}
       </div>

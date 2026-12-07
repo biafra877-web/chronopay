@@ -6,6 +6,8 @@ import { EmployeePortal } from "./components/EmployeePortal.tsx";
 import { EmployerTreasury } from "./components/EmployerTreasury.tsx";
 import {
   api,
+  getAuthToken,
+  setAuthToken,
   type ChainEvent,
   type DashboardStats,
   type Employer,
@@ -17,6 +19,7 @@ import {
   connectDemoWallet,
   connectStellarWallet,
   shortAddress,
+  signAuthMessage,
   type ConnectedWallet,
 } from "./lib/wallet.ts";
 
@@ -59,13 +62,39 @@ export default function App() {
     void refreshAll();
   }, [refreshAll]);
 
+  const [authedAddress, setAuthedAddress] = useState<string | null>(() =>
+    getAuthToken() ? "cached" : null,
+  );
+
+  const authenticateWallet = async (address: string) => {
+    const ch = await api.authChallenge(address);
+    const sig = await signAuthMessage(ch.message, address);
+    const ver = await api.authVerify({
+      address,
+      nonce: ch.nonce,
+      signatureBase64: sig,
+    });
+    setAuthToken(ver.token);
+    setAuthedAddress(ver.address);
+  };
+
   const handleConnect = async () => {
     try {
       setError(null);
-      setWallet(await connectStellarWallet());
+      const connected = await connectStellarWallet(stats?.networkPassphrase);
+      setWallet(connected);
+      if (stats?.authRequired) {
+        await authenticateWallet(connected.address);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to connect Freighter wallet");
     }
+  };
+
+  const handleDisconnect = () => {
+    setWallet(null);
+    setAuthToken(null);
+    setAuthedAddress(null);
   };
 
   const mode = stats?.indexer.mode ?? "sandbox";
@@ -116,8 +145,16 @@ export default function App() {
                   <Wallet className="h-4 w-4 text-cyan-400" />
                   {shortAddress(wallet.address)} ({wallet.source})
                 </span>
+                {stats?.authRequired && wallet.source === "freighter" && !authedAddress && (
+                  <button
+                    onClick={() => void authenticateWallet(wallet.address).catch((e) => setError(e instanceof Error ? e.message : "Auth failed"))}
+                    className="rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-2 text-xs font-medium text-cyan-300 hover:bg-cyan-500/20"
+                  >
+                    Sign In
+                  </button>
+                )}
                 <button
-                  onClick={() => setWallet(null)}
+                  onClick={handleDisconnect}
                   className="rounded-lg border border-slate-700 px-2.5 py-2 text-xs text-slate-300 hover:bg-slate-800"
                 >
                   Disconnect
