@@ -1,4 +1,12 @@
-import { scValToNative, xdr } from "@stellar/stellar-sdk";
+import {
+  Account,
+  Contract,
+  TransactionBuilder,
+  nativeToScVal,
+  rpc,
+  scValToNative,
+  xdr,
+} from "@stellar/stellar-sdk";
 import type { AppConfig } from "./config.js";
 import type { PayrollStore } from "./db.js";
 
@@ -135,6 +143,8 @@ export function projectDecodedEvent(
   } else if (kind === "stream") {
     const streamId = Number(topicId ?? p.stream_id ?? p.streamId ?? 0);
     if (streamId > 0) {
+      const rawWithholding = p.withholding_bps ?? p.withholdingBps;
+      const rawEwaCap = p.ewa_cap_bps ?? p.ewaCapBps;
       store.projectStreamCreated({
         streamId,
         employer: String(p.employer ?? ""),
@@ -143,6 +153,9 @@ export function projectDecodedEvent(
         startTime: Number(p.start_time ?? p.startTime ?? ts),
         endTime: Number(p.end_time ?? p.endTime ?? ts + 30 * 86_400),
         totalAllocation: String(p.total_allocation ?? p.totalAllocation ?? "0"),
+        withholdingBps:
+          rawWithholding !== undefined ? Number(rawWithholding) : undefined,
+        ewaCapBps: rawEwaCap !== undefined ? Number(rawEwaCap) : undefined,
         timestamp: ts,
       });
     }
@@ -194,6 +207,7 @@ export class SorobanIndexer {
   private running = false;
   private lastPollAt: number | null = null;
   private lastError: string | null = null;
+  private activePoll: Promise<number> | null = null;
 
   constructor(
     private readonly store: PayrollStore,
@@ -214,7 +228,15 @@ export class SorobanIndexer {
     this.timer = setInterval(() => {
       void this.pollOnce();
     }, this.config.indexerPollMs);
-    void this.pollOnce();
+    void this.bootstrapAndPoll();
+  }
+
+  private async bootstrapAndPoll(): Promise<void> {
+    const cursor = Number(this.store.getIndexerCursor("last_ledger") ?? "0");
+    if (cursor <= 0) {
+      await this.hydrateOnChainState();
+    }
+    await this.pollOnce();
   }
 
   stop(): void {
@@ -298,7 +320,153 @@ export class SorobanIndexer {
     return insertedCount;
   }
 
+  private async simulateContractRead(
+    server: rpc.Server,
+    contractId: string,
+    method: string,
+    args: xdr.ScVal[] = [],
+  ): Promise<unknown> {
+    const dummy = new Account(
+      "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      "0",
+    );
+    const contract = new Contract(contractId);
+    const tx = new TransactionBuilder(dummy, {
+      fee: "100",
+      networkPassphrase: this.config.networkPassphrase,
+    })
+      .addOperation(contract.call(method, ...args))
+      .setTimeout(30)
+      .build();
+
+    const sim = await server.simulateTransaction(tx);
+    if (!rpc.Api.isSimulationSuccess(sim) || !sim.result?.retval) {
+      throw new Error(`Simulation failed for ${method}`);
+    }
+    return normalizeForJson(scValToNative(sim.result.retval));
+  }
+
+  async hydrateOnChainState(): Promise<void> {
+    const server = new rpc.Server(this.config.sorobanRpcUrl);
+    const now = Math.floor(Date.now() / 1000);
+    const employersSeen = new Set<string>();
+
+    try {
+      if (this.config.employerRegistryContractId) {
+        const empCount = Number(
+          await this.simulateContractRead(
+            server,
+            this.config.employerRegistryContractId,
+            "employer_count",
+          ),
+        );
+        for (let id = 1; id <= empCount; id++) {
+          try {
+            const emp = (await this.simulateContractRead(
+              server,
+              this.config.employerRegistryContractId,
+              "get_employer",
+              [nativeToScVal(BigInt(id), { type: "u64" })],
+            )) as Record<string, unknown>;
+            const owner = String(emp.owner ?? "");
+            if (owner) {
+              employersSeen.add(owner);
+              this.store.projectEmployerRegistered({
+                employerId: Number(emp.id ?? id),
+                owner,
+                name: String(emp.name ?? `Employer ${owner.slice(0, 8)}`),
+                jurisdiction: String(emp.jurisdiction ?? "GLOBAL"),
+                active: Boolean(emp.active ?? true),
+                timestamp: Number(emp.created_at ?? now),
+              });
+            }
+          } catch {
+            // Skip missing employer record
+          }
+        }
+      }
+
+      if (this.config.payrollTreasuryContractId) {
+        const streamCount = Number(
+          await this.simulateContractRead(
+            server,
+            this.config.payrollTreasuryContractId,
+            "stream_count",
+          ),
+        );
+        for (let sid = 1; sid <= streamCount; sid++) {
+          try {
+            const s = (await this.simulateContractRead(
+              server,
+              this.config.payrollTreasuryContractId,
+              "get_stream",
+              [nativeToScVal(BigInt(sid), { type: "u64" })],
+            )) as Record<string, unknown>;
+            const employer = String(s.employer ?? "");
+            if (employer) employersSeen.add(employer);
+            const rawStatus = s.status;
+            const statusStr = Array.isArray(rawStatus)
+              ? String(rawStatus[0] ?? "Active")
+              : String(rawStatus ?? "Active");
+            const status =
+              statusStr === "Reconciled" || statusStr === "Cancelled"
+                ? statusStr
+                : "Active";
+
+            this.store.upsertHydratedStream({
+              streamId: Number(s.id ?? sid),
+              employer,
+              employee: String(s.employee ?? ""),
+              ratePerSecond: String(s.rate_per_second ?? "0"),
+              startTime: Number(s.start_time ?? now),
+              endTime: Number(s.end_time ?? now),
+              withholdingBps: Number(s.withholding_bps ?? 1500),
+              ewaCapBps: Number(s.ewa_cap_bps ?? 8000),
+              totalAllocation: String(s.total_allocation ?? "0"),
+              netWithdrawn: String(s.net_withdrawn ?? "0"),
+              taxAccounted: String(s.tax_accounted ?? "0"),
+              status,
+              timestamp: Number(s.start_time ?? now),
+            });
+          } catch {
+            // Skip missing stream record
+          }
+        }
+
+        for (const employer of employersSeen) {
+          try {
+            const t = (await this.simulateContractRead(
+              server,
+              this.config.payrollTreasuryContractId,
+              "get_treasury",
+              [nativeToScVal(employer, { type: "address" })],
+            )) as Record<string, unknown>;
+            this.store.upsertHydratedTreasury({
+              employer,
+              deposited: String(t.deposited ?? "0"),
+              reserved: String(t.reserved ?? "0"),
+              taxWithheld: String(t.tax_withheld ?? "0"),
+              timestamp: now,
+            });
+          } catch {
+            // Skip treasury read error
+          }
+        }
+      }
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   async pollOnce(): Promise<number> {
+    if (this.activePoll) return this.activePoll;
+    this.activePoll = this.runPollOnce().finally(() => {
+      this.activePoll = null;
+    });
+    return this.activePoll;
+  }
+
+  private async runPollOnce(): Promise<number> {
     const contractIds = this.getContractIds();
     if (contractIds.length === 0) return 0;
     this.lastPollAt = Math.floor(Date.now() / 1000);
@@ -313,6 +481,8 @@ export class SorobanIndexer {
       let cursor: string | undefined;
       let totalInserted = 0;
       let latestLedger = lastLedger;
+      let maxIngestedLedger = lastLedger;
+      let finishedPagination = false;
 
       for (let page = 0; page < 20; page++) {
         const pagination: { limit: number; cursor?: string } = { limit: 100 };
@@ -362,18 +532,25 @@ export class SorobanIndexer {
         const events = json.result?.events ?? [];
         if (events.length > 0) {
           totalInserted += this.ingestEvents(events);
+          for (const ev of events) {
+            if (ev.ledger > maxIngestedLedger) {
+              maxIngestedLedger = ev.ledger;
+            }
+          }
         }
         if (json.result?.latestLedger && json.result.latestLedger > latestLedger) {
           latestLedger = json.result.latestLedger;
         }
         cursor = json.result?.cursor;
         if (!cursor || events.length < 100) {
+          finishedPagination = true;
           break;
         }
       }
 
-      if (latestLedger > lastLedger) {
-        this.store.setIndexerCursor("last_ledger", String(latestLedger));
+      const nextCursor = finishedPagination ? latestLedger : maxIngestedLedger;
+      if (nextCursor > lastLedger) {
+        this.store.setIndexerCursor("last_ledger", String(nextCursor));
       }
       this.lastError = null;
       return totalInserted;

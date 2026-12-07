@@ -3,6 +3,7 @@ import { monthlySalaryToRatePerSecond } from "@chronopay/sdk";
 
 export interface EmployerRow {
   id: number;
+  chain_employer_id: number | null;
   owner: string;
   name: string;
   jurisdiction: string;
@@ -10,6 +11,18 @@ export interface EmployerRow {
   reserved: string;
   tax_withheld: string;
   active: number;
+  created_at: number;
+}
+
+export interface StreamMetadataRow {
+  id: number;
+  employer_address: string;
+  employee_address: string;
+  employee_name: string;
+  employee_country: string;
+  withholding_bps: number | null;
+  ewa_cap_bps: number | null;
+  consumed: number;
   created_at: number;
 }
 
@@ -84,6 +97,7 @@ export class PayrollStore {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS employers (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chain_employer_id INTEGER,
         owner TEXT NOT NULL,
         name TEXT NOT NULL,
         jurisdiction TEXT NOT NULL,
@@ -91,6 +105,18 @@ export class PayrollStore {
         reserved TEXT NOT NULL DEFAULT '0',
         tax_withheld TEXT NOT NULL DEFAULT '0',
         active INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS stream_metadata (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        employer_address TEXT NOT NULL,
+        employee_address TEXT NOT NULL,
+        employee_name TEXT NOT NULL,
+        employee_country TEXT NOT NULL,
+        withholding_bps INTEGER,
+        ewa_cap_bps INTEGER,
+        consumed INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
 
@@ -155,6 +181,7 @@ export class PayrollStore {
 
     // Safe migrations for pre-existing SQLite databases
     for (const stmt of [
+      "ALTER TABLE employers ADD COLUMN chain_employer_id INTEGER",
       "ALTER TABLE streams ADD COLUMN cancelled_at INTEGER",
       "ALTER TABLE reconciliations ADD COLUMN tx_hash TEXT NOT NULL DEFAULT ''",
       "ALTER TABLE chain_events ADD COLUMN event_id TEXT",
@@ -165,6 +192,9 @@ export class PayrollStore {
         // Column already exists
       }
     }
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_employers_chain_id ON employers(chain_employer_id)",
+    );
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_chain_events_event_id ON chain_events(event_id)",
     );
@@ -294,6 +324,57 @@ export class PayrollStore {
       .get(owner) as unknown as EmployerRow | undefined;
   }
 
+  getEmployerByChainId(chainEmployerId: number): EmployerRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM employers WHERE chain_employer_id = ? LIMIT 1")
+      .get(chainEmployerId) as unknown as EmployerRow | undefined;
+  }
+
+  savePendingStreamMetadata(input: {
+    employerAddress: string;
+    employeeAddress: string;
+    employeeName: string;
+    employeeCountry: string;
+    withholdingBps?: number;
+    ewaCapBps?: number;
+  }): void {
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare(
+        `INSERT INTO stream_metadata
+         (employer_address, employee_address, employee_name, employee_country, withholding_bps, ewa_cap_bps, consumed, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+      )
+      .run(
+        input.employerAddress,
+        input.employeeAddress,
+        input.employeeName,
+        input.employeeCountry,
+        input.withholdingBps ?? null,
+        input.ewaCapBps ?? null,
+        now,
+      );
+  }
+
+  consumePendingStreamMetadata(
+    employerAddress: string,
+    employeeAddress: string,
+  ): StreamMetadataRow | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM stream_metadata
+         WHERE employer_address = ? AND employee_address = ? AND consumed = 0
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(employerAddress, employeeAddress) as unknown as StreamMetadataRow | undefined;
+    if (row) {
+      this.db
+        .prepare("UPDATE stream_metadata SET consumed = 1 WHERE id = ?")
+        .run(row.id);
+    }
+    return row;
+  }
+
   fundEmployer(id: number, amount: bigint): EmployerRow {
     const emp = this.getEmployer(id);
     if (!emp) throw new Error("Employer not found");
@@ -380,22 +461,40 @@ export class PayrollStore {
     owner: string;
     name: string;
     jurisdiction: string;
+    active?: boolean;
     timestamp: number;
   }): void {
     const existing =
-      this.getEmployer(input.employerId) ?? this.getEmployerByOwner(input.owner);
+      this.getEmployerByChainId(input.employerId) ??
+      this.getEmployerByOwner(input.owner);
     if (existing) {
       this.db
-        .prepare("UPDATE employers SET owner = ?, name = ?, jurisdiction = ?, active = 1 WHERE id = ?")
-        .run(input.owner, input.name, input.jurisdiction, existing.id);
+        .prepare(
+          "UPDATE employers SET chain_employer_id = ?, owner = ?, name = ?, jurisdiction = ?, active = ? WHERE id = ?",
+        )
+        .run(
+          input.employerId,
+          input.owner,
+          input.name,
+          input.jurisdiction,
+          input.active === false ? 0 : 1,
+          existing.id,
+        );
       return;
     }
     this.db
       .prepare(
-        `INSERT INTO employers (id, owner, name, jurisdiction, deposited, reserved, tax_withheld, active, created_at)
-         VALUES (?, ?, ?, ?, '0', '0', '0', 1, ?)`,
+        `INSERT INTO employers (chain_employer_id, owner, name, jurisdiction, deposited, reserved, tax_withheld, active, created_at)
+         VALUES (?, ?, ?, ?, '0', '0', '0', ?, ?)`,
       )
-      .run(input.employerId, input.owner, input.name, input.jurisdiction, input.timestamp);
+      .run(
+        input.employerId,
+        input.owner,
+        input.name,
+        input.jurisdiction,
+        input.active === false ? 0 : 1,
+        input.timestamp,
+      );
   }
 
   projectEmployerUpdated(input: {
@@ -404,14 +503,18 @@ export class PayrollStore {
     jurisdiction: string;
   }): void {
     this.db
-      .prepare("UPDATE employers SET name = ?, jurisdiction = ? WHERE id = ?")
-      .run(input.name, input.jurisdiction, input.employerId);
+      .prepare(
+        "UPDATE employers SET name = ?, jurisdiction = ? WHERE chain_employer_id = ? OR id = ?",
+      )
+      .run(input.name, input.jurisdiction, input.employerId, input.employerId);
   }
 
   projectEmployerStatus(input: { employerId: number; active: boolean }): void {
     this.db
-      .prepare("UPDATE employers SET active = ? WHERE id = ?")
-      .run(input.active ? 1 : 0, input.employerId);
+      .prepare(
+        "UPDATE employers SET active = ? WHERE chain_employer_id = ? OR id = ?",
+      )
+      .run(input.active ? 1 : 0, input.employerId, input.employerId);
   }
 
   projectTreasuryFunded(input: {
@@ -461,6 +564,8 @@ export class PayrollStore {
     startTime: number;
     endTime: number;
     totalAllocation: string;
+    employeeName?: string;
+    employeeCountry?: string;
     withholdingBps?: number;
     ewaCapBps?: number;
     timestamp: number;
@@ -468,6 +573,16 @@ export class PayrollStore {
     const emp = this.ensureEmployerByOwner(input.employer, input.timestamp);
     const existing = this.getStream(input.streamId);
     if (!existing) {
+      const meta = this.consumePendingStreamMetadata(input.employer, input.employee);
+      const withholdingBps = input.withholdingBps ?? meta?.withholding_bps ?? 1500;
+      const ewaCapBps = input.ewaCapBps ?? meta?.ewa_cap_bps ?? 8000;
+      const employeeName =
+        input.employeeName ??
+        meta?.employee_name ??
+        `Worker ${input.employee.slice(0, 8)}`;
+      const employeeCountry =
+        input.employeeCountry ?? meta?.employee_country ?? "GLOBAL";
+
       const nextReserved = (BigInt(emp.reserved) + BigInt(input.totalAllocation)).toString();
       this.db
         .prepare("UPDATE employers SET reserved = ? WHERE id = ?")
@@ -476,23 +591,112 @@ export class PayrollStore {
         .prepare(
           `INSERT INTO streams
            (id, employer_id, employer_address, employee_name, employee_country, employee_address, rate_per_second, start_time, end_time, withholding_bps, ewa_cap_bps, total_allocation, net_withdrawn, tax_accounted, status, created_at)
-           VALUES (?, ?, ?, ?, 'GLOBAL', ?, ?, ?, ?, ?, ?, ?, '0', '0', 'Active', ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '0', '0', 'Active', ?)`,
         )
         .run(
           input.streamId,
           emp.id,
           input.employer,
-          `Worker ${input.employee.slice(0, 8)}`,
+          employeeName,
+          employeeCountry,
           input.employee,
           input.ratePerSecond,
           input.startTime,
           input.endTime,
-          input.withholdingBps ?? 1500,
-          input.ewaCapBps ?? 8000,
+          withholdingBps,
+          ewaCapBps,
           input.totalAllocation,
           input.timestamp,
         );
     }
+  }
+
+  upsertHydratedTreasury(input: {
+    employer: string;
+    deposited: string;
+    reserved: string;
+    taxWithheld: string;
+    timestamp: number;
+  }): EmployerRow {
+    const emp = this.ensureEmployerByOwner(input.employer, input.timestamp);
+    this.db
+      .prepare(
+        "UPDATE employers SET deposited = ?, reserved = ?, tax_withheld = ? WHERE id = ?",
+      )
+      .run(input.deposited, input.reserved, input.taxWithheld, emp.id);
+    return this.getEmployer(emp.id)!;
+  }
+
+  upsertHydratedStream(input: {
+    streamId: number;
+    employer: string;
+    employee: string;
+    ratePerSecond: string;
+    startTime: number;
+    endTime: number;
+    withholdingBps: number;
+    ewaCapBps: number;
+    totalAllocation: string;
+    netWithdrawn: string;
+    taxAccounted: string;
+    status: "Active" | "Reconciled" | "Cancelled";
+    timestamp: number;
+  }): void {
+    const emp = this.ensureEmployerByOwner(input.employer, input.timestamp);
+    const existing = this.getStream(input.streamId);
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE streams
+           SET employer_id = ?, employer_address = ?, employee_address = ?,
+               rate_per_second = ?, start_time = ?, end_time = ?,
+               withholding_bps = ?, ewa_cap_bps = ?, total_allocation = ?,
+               net_withdrawn = ?, tax_accounted = ?, status = ?
+           WHERE id = ?`,
+        )
+        .run(
+          emp.id,
+          input.employer,
+          input.employee,
+          input.ratePerSecond,
+          input.startTime,
+          input.endTime,
+          input.withholdingBps,
+          input.ewaCapBps,
+          input.totalAllocation,
+          input.netWithdrawn,
+          input.taxAccounted,
+          input.status,
+          input.streamId,
+        );
+      return;
+    }
+
+    const meta = this.consumePendingStreamMetadata(input.employer, input.employee);
+    this.db
+      .prepare(
+        `INSERT INTO streams
+         (id, employer_id, employer_address, employee_name, employee_country, employee_address, rate_per_second, start_time, end_time, withholding_bps, ewa_cap_bps, total_allocation, net_withdrawn, tax_accounted, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.streamId,
+        emp.id,
+        input.employer,
+        meta?.employee_name ?? `Worker ${input.employee.slice(0, 8)}`,
+        meta?.employee_country ?? "GLOBAL",
+        input.employee,
+        input.ratePerSecond,
+        input.startTime,
+        input.endTime,
+        input.withholdingBps,
+        input.ewaCapBps,
+        input.totalAllocation,
+        input.netWithdrawn,
+        input.taxAccounted,
+        input.status,
+        input.timestamp,
+      );
   }
 
   projectWageWithdrawn(input: {

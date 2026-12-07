@@ -1,9 +1,19 @@
+import fs from "node:fs";
+import path from "node:path";
 import { buildServer } from "./server.js";
 
-try {
-  process.loadEnvFile?.();
-} catch {
-  // .env is optional
+for (const candidate of [
+  path.resolve(process.cwd(), ".env"),
+  path.resolve(process.cwd(), "../../.env"),
+]) {
+  try {
+    if (fs.existsSync(candidate)) {
+      process.loadEnvFile?.(candidate);
+      break;
+    }
+  } catch {
+    // .env is optional
+  }
 }
 
 async function main() {
