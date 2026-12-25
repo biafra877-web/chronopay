@@ -18,9 +18,11 @@ import {
 import {
   connectDemoWallet,
   connectStellarWallet,
+  getWalletProviders,
   shortAddress,
   signAuthMessage,
   type ConnectedWallet,
+  type WalletProvider,
 } from "./lib/wallet.ts";
 
 type Tab = "employee" | "employer" | "compliance" | "activity";
@@ -66,7 +68,11 @@ export default function App() {
     getAuthToken() ? "cached" : null,
   );
 
-  const authenticateWallet = async (address: string) => {
+  const [selectedProvider, setSelectedProvider] =
+    useState<Exclude<WalletProvider, "demo">>("freighter");
+
+  const authenticateWallet = async (address: string, provider: WalletProvider) => {
+    if (provider !== "freighter") return;
     const ch = await api.authChallenge(address);
     const sig = await signAuthMessage(ch.message, address);
     const ver = await api.authVerify({
@@ -81,13 +87,16 @@ export default function App() {
   const handleConnect = async () => {
     try {
       setError(null);
-      const connected = await connectStellarWallet(stats?.networkPassphrase);
+      const connected = await connectStellarWallet(
+        stats?.networkPassphrase,
+        selectedProvider,
+      );
       setWallet(connected);
       if (stats?.authRequired) {
-        await authenticateWallet(connected.address);
+        await authenticateWallet(connected.address, connected.source);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to connect Freighter wallet");
+      setError(err instanceof Error ? err.message : `Failed to connect ${selectedProvider} wallet`);
     }
   };
 
@@ -145,9 +154,9 @@ export default function App() {
                   <Wallet className="h-4 w-4 text-cyan-400" />
                   {shortAddress(wallet.address)} ({wallet.source})
                 </span>
-                {stats?.authRequired && wallet.source === "freighter" && !authedAddress && (
+                {stats?.authRequired && wallet.source !== "demo" && !authedAddress && (
                   <button
-                    onClick={() => void authenticateWallet(wallet.address).catch((e) => setError(e instanceof Error ? e.message : "Auth failed"))}
+                    onClick={() => void authenticateWallet(wallet.address, wallet.source).catch((e) => setError(e instanceof Error ? e.message : "Auth failed"))}
                     className="rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-2 text-xs font-medium text-cyan-300 hover:bg-cyan-500/20"
                   >
                     Sign In
@@ -162,12 +171,26 @@ export default function App() {
               </div>
             ) : (
               <div className="inline-flex items-center gap-2">
+                <select
+                  aria-label="Wallet provider"
+                  value={selectedProvider}
+                  onChange={(e) =>
+                    setSelectedProvider(e.target.value as Exclude<WalletProvider, "demo">)
+                  }
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-xs text-slate-200"
+                >
+                  {getWalletProviders().map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
                 <button
                   onClick={handleConnect}
                   className="inline-flex items-center gap-2 rounded-lg bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-100 ring-1 ring-slate-700 transition hover:bg-slate-700"
                 >
                   <Wallet className="h-4 w-4 text-cyan-400" />
-                  Connect Freighter
+                  Connect Wallet
                 </button>
                 {mode === "sandbox" && (
                   <button

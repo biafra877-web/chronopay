@@ -62,8 +62,8 @@ export function EmployerTreasury({
   const [msg, setMsg] = useState<{ text: string; type: "success" | "error" } | null>(null);
 
   const requireFreighterAddress = (): string => {
-    if (!wallet || wallet.source !== "freighter") {
-      throw new Error("Connect your Freighter wallet to sign live Soroban transactions.");
+    if (!wallet || wallet.source === "demo") {
+      throw new Error("Connect a Stellar wallet (Freighter, xBull, Lobstr, or Albedo) to sign live Soroban transactions.");
     }
     return wallet.address;
   };
@@ -72,7 +72,12 @@ export function EmployerTreasury({
     prepareFn: () => Promise<{ xdr: string; networkPassphrase: string }>,
   ) => {
     const { xdr, networkPassphrase } = await prepareFn();
-    const signedXdr = await signSorobanTransaction(xdr, networkPassphrase, wallet?.address);
+    const signedXdr = await signSorobanTransaction(
+      xdr,
+      networkPassphrase,
+      wallet?.address,
+      wallet?.source,
+    );
     return api.submitTx(signedXdr);
   };
 
@@ -488,7 +493,7 @@ export function EmployerTreasury({
         </div>
       </div>
 
-      {mode === "soroban-rpc" && wallet?.source === "freighter" && (!walletEmployer || walletEmployer.active === 0) && (
+      {mode === "soroban-rpc" && wallet && wallet.source !== "demo" && (!walletEmployer || walletEmployer.active === 0) && (
         <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
           {!walletEmployer
             ? "Your connected wallet is not yet registered in the Employer Registry. Register your employer profile above before funding or creating streams."

@@ -80,15 +80,15 @@ export function EmployeePortal({
         requested = String(Math.round(num * Number(STROOPS_PER_USDC)));
       }
       if (mode === "soroban-rpc") {
-        if (!wallet || wallet.source !== "freighter") {
-          throw new Error("Connect your Freighter wallet to sign live Soroban withdrawals.");
+        if (!wallet || wallet.source === "demo") {
+          throw new Error("Connect a Stellar wallet (Freighter, xBull, Lobstr, or Albedo) to sign live Soroban withdrawals.");
         }
         const { xdr, networkPassphrase } = await api.prepareWithdraw({
           employee: wallet.address,
           streamId: stream.id,
           requestedNetStroops: requested,
         });
-        const signedXdr = await signSorobanTransaction(xdr, networkPassphrase, wallet.address);
+        const signedXdr = await signSorobanTransaction(xdr, networkPassphrase, wallet.address, wallet.source);
         const res = await api.submitTx(signedXdr);
         setCustomUsdc("");
         setReceipt({
