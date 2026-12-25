@@ -380,3 +380,109 @@ fn test_protocol_fee_split_and_boundary_guards() {
     assert_eq!(h.token.balance(&h.employee), 199_000);
     assert_eq!(h.token.balance(&h.fee_collector), 1_000);
 }
+
+#[test]
+fn test_two_step_admin_and_randomized_solvency_invariant() {
+    let h = setup(25); // 0.25% protocol fee
+    let new_admin = Address::generate(&h.env);
+    assert!(h.client.try_accept_admin().is_err());
+    h.client.propose_admin(&new_admin);
+    h.client.accept_admin();
+    assert_eq!(h.client.get_config().admin, new_admin);
+
+    let contract_addr = h.client.address.clone();
+    let tax_recipient = Address::generate(&h.env);
+    let mut now = 1_700_000_000u64;
+    let mut seed: u64 = 0x5EED_C410_9047_1234;
+    let mut stream_ids = [0u64; 16];
+    let mut stream_count = 0usize;
+
+    let next_rand = |s: &mut u64| -> u64 {
+        *s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *s >> 32
+    };
+
+    h.client
+        .fund_treasury(&h.employer, &h.token_addr, &10_000_000);
+
+    for _step in 0..60 {
+        now += (next_rand(&mut seed) % 120) + 1;
+        h.env.ledger().with_mut(|l| l.timestamp = now);
+
+        let op = next_rand(&mut seed) % 6;
+        match op {
+            0 => {
+                // Fund random small amount if employer has balance
+                let emp_bal = h.token.balance(&h.employer);
+                if emp_bal >= 500_000 {
+                    let amt = ((next_rand(&mut seed) % 400_000) + 50_000) as i128;
+                    let _ = h.client.try_fund_treasury(&h.employer, &h.token_addr, &amt);
+                }
+            }
+            1 if stream_count < stream_ids.len() => {
+                let rate = ((next_rand(&mut seed) % 500) + 100) as i128;
+                let dur = (next_rand(&mut seed) % 500) + 200;
+                let tax_bps = ((next_rand(&mut seed) % 30) * 100) as u32;
+                let ewa_bps = (((next_rand(&mut seed) % 6) + 5) * 1000) as u32;
+                if let Ok(Ok(sid)) = h.client.try_create_stream(
+                    &h.employer,
+                    &h.employee,
+                    &h.token_addr,
+                    &rate,
+                    &now,
+                    &(now + dur),
+                    &tax_bps,
+                    &ewa_bps,
+                ) {
+                    stream_ids[stream_count] = sid;
+                    stream_count += 1;
+                }
+            }
+            2 if stream_count > 0 => {
+                let idx = (next_rand(&mut seed) as usize) % stream_count;
+                let _ = h.client.try_withdraw_earned(&stream_ids[idx], &0);
+            }
+            3 if stream_count > 0 => {
+                let idx = (next_rand(&mut seed) as usize) % stream_count;
+                let _ = h.client.try_reconcile_stream(&stream_ids[idx]);
+            }
+            4 if stream_count > 0 => {
+                let idx = (next_rand(&mut seed) as usize) % stream_count;
+                let _ = h.client.try_cancel_stream(&stream_ids[idx]);
+            }
+            _ => {
+                let t = h.client.get_treasury(&h.employer, &h.token_addr);
+                let free = t.deposited - t.reserved - t.tax_withheld;
+                if free > 10_000 {
+                    let _ = h
+                        .client
+                        .try_withdraw_surplus(&h.employer, &h.token_addr, &(free / 2));
+                }
+                if t.tax_withheld > 0 {
+                    let _ = h.client.try_remit_tax(
+                        &h.employer,
+                        &h.token_addr,
+                        &tax_recipient,
+                        &t.tax_withheld,
+                    );
+                }
+            }
+        }
+
+        // Core solvency & backing invariants must hold after every single step
+        let t = h.client.get_treasury(&h.employer, &h.token_addr);
+        assert!(t.deposited >= 0);
+        assert!(t.reserved >= 0);
+        assert!(t.tax_withheld >= 0);
+        assert!(
+            t.deposited >= t.reserved + t.tax_withheld,
+            "Solvency violated: deposited={} < reserved={} + tax={}",
+            t.deposited,
+            t.reserved,
+            t.tax_withheld
+        );
+        assert_eq!(h.token.balance(&contract_addr), t.deposited);
+    }
+}

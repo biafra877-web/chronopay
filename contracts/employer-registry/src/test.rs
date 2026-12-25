@@ -131,3 +131,29 @@ fn test_double_init_and_status_auth() {
     // Unregistered owner is not active
     assert!(!client.is_owner_active(&stranger));
 }
+
+#[test]
+fn test_two_step_admin_transfer() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _admin) = setup(&env, true);
+    let new_admin = Address::generate(&env);
+
+    // Cannot accept before proposal
+    assert!(client.try_accept_admin().is_err());
+
+    client.propose_admin(&new_admin);
+    client.accept_admin();
+
+    // New admin can now update KYB requirement
+    client.set_require_kyb(&false);
+    let owner = Address::generate(&env);
+    let id = client.register_employer(
+        &owner,
+        &String::from_str(&env, "Transferred Co"),
+        &String::from_str(&env, "US"),
+        &String::from_str(&env, "https://example.com"),
+    );
+    assert!(client.is_active(&id));
+}

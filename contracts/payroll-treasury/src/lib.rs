@@ -84,11 +84,27 @@ impl PayrollTreasuryContract {
         Ok(config)
     }
 
-    pub fn transfer_admin(env: Env, new_admin: Address) -> Result<(), PayrollError> {
-        let mut config = read_config(&env)?;
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), PayrollError> {
+        let config = read_config(&env)?;
         config.admin.require_auth();
-        config.admin = new_admin;
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        extend_instance(&env);
+        Ok(())
+    }
+
+    pub fn accept_admin(env: Env) -> Result<(), PayrollError> {
+        let mut config = read_config(&env)?;
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(PayrollError::Unauthorized)?;
+        pending.require_auth();
+        config.admin = pending;
         env.storage().instance().set(&DataKey::Config, &config);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
         extend_instance(&env);
         Ok(())
     }

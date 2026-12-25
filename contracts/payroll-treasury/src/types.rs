@@ -61,6 +61,7 @@ pub struct AccrualSnapshot {
 #[derive(Clone)]
 pub enum DataKey {
     Config,
+    PendingAdmin,
     NextStreamId,
     AllowedToken(Address),
     Treasury(Address, Address),

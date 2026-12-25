@@ -55,6 +55,29 @@ impl EmployerRegistryContract {
         Ok(())
     }
 
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), EmployerError> {
+        let admin = read_admin(&env)?;
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        extend_instance(&env);
+        Ok(())
+    }
+
+    pub fn accept_admin(env: Env) -> Result<(), EmployerError> {
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(EmployerError::Unauthorized)?;
+        pending.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &pending);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        extend_instance(&env);
+        Ok(())
+    }
+
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), EmployerError> {
         let admin = read_admin(&env)?;
         admin.require_auth();

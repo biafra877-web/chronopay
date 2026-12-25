@@ -29,6 +29,7 @@ pub struct Employer {
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
+    PendingAdmin,
     Verifier,
     RequireKyb,
     NextId,
