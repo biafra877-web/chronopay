@@ -13,7 +13,7 @@ pub enum StreamStatus {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
     pub admin: Address,
-    pub token: Address,
+    pub default_token: Address,
     pub fee_collector: Address,
     pub fee_bps: u32,
     pub employer_registry: Option<Address>,
@@ -34,6 +34,7 @@ pub struct Stream {
     pub id: u64,
     pub employer: Address,
     pub employee: Address,
+    pub token: Address,
     pub rate_per_second: i128,
     pub start_time: u64,
     pub end_time: u64,
@@ -61,6 +62,7 @@ pub struct AccrualSnapshot {
 pub enum DataKey {
     Config,
     NextStreamId,
-    Treasury(Address),
+    AllowedToken(Address),
+    Treasury(Address, Address),
     Stream(u64),
 }

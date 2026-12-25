@@ -20,4 +20,6 @@ pub enum PayrollError {
     ContractPaused = 14,
     EmployerNotActive = 15,
     InsufficientTaxWithheld = 16,
+    TokenNotAllowed = 17,
+    ArithmeticOverflow = 18,
 }

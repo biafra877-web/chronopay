@@ -33,7 +33,7 @@ stellar contract invoke \
   --id "$EMPLOYER_REGISTRY_ID" \
   --source "$SOURCE_ACCOUNT" \
   --network "$NETWORK" \
-  -- initialize --admin "$ADMIN_ADDR"
+  -- initialize --admin "$ADMIN_ADDR" --require_kyb "${REQUIRE_KYB:-true}"
 
 echo "==> Deploying payroll-treasury to $NETWORK..."
 PAYROLL_TREASURY_ID="$(stellar contract deploy \
@@ -48,7 +48,7 @@ stellar contract invoke \
   --network "$NETWORK" \
   -- initialize \
   --admin "$ADMIN_ADDR" \
-  --token "$TOKEN_ID" \
+  --default_token "$TOKEN_ID" \
   --fee_collector "$FEE_COLLECTOR" \
   --fee_bps "$FEE_BPS" \
   --employer_registry "$EMPLOYER_REGISTRY_ID"

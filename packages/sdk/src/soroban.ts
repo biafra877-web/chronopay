@@ -4,6 +4,7 @@ import {
   TransactionBuilder,
   nativeToScVal,
   rpc,
+  type xdr,
 } from "@stellar/stellar-sdk";
 
 export interface SorobanBaseParams {
@@ -18,24 +19,32 @@ export interface RegistryBaseParams {
   registryContractId: string;
 }
 
-export async function buildFundTreasuryTx(
-  params: SorobanBaseParams & { employer: string; amount: string | bigint },
-): Promise<{ xdr: string }> {
+export type KybStatus = "Pending" | "Verified" | "Rejected" | "Suspended";
+
+const KYB_STATUS_CODE: Record<KybStatus, number> = {
+  Pending: 0,
+  Verified: 1,
+  Rejected: 2,
+  Suspended: 3,
+};
+
+async function prepareContractCall(params: {
+  rpcUrl: string;
+  networkPassphrase: string;
+  sourceAddress: string;
+  contractId: string;
+  method: string;
+  args: xdr.ScVal[];
+}): Promise<{ xdr: string }> {
   const server = new rpc.Server(params.rpcUrl);
-  const account = await server.getAccount(params.employer);
-  const contract = new Contract(params.treasuryContractId);
+  const account = await server.getAccount(params.sourceAddress);
+  const contract = new Contract(params.contractId);
 
   const tx = new TransactionBuilder(account, {
     fee: "100000",
     networkPassphrase: params.networkPassphrase,
   })
-    .addOperation(
-      contract.call(
-        "fund_treasury",
-        new Address(params.employer).toScVal(),
-        nativeToScVal(BigInt(params.amount), { type: "i128" }),
-      ),
-    )
+    .addOperation(contract.call(params.method, ...params.args))
     .setTimeout(120)
     .build();
 
@@ -43,10 +52,32 @@ export async function buildFundTreasuryTx(
   return { xdr: prepared.toXDR() };
 }
 
+export async function buildFundTreasuryTx(
+  params: SorobanBaseParams & {
+    employer: string;
+    token: string;
+    amount: string | bigint;
+  },
+): Promise<{ xdr: string }> {
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    sourceAddress: params.employer,
+    contractId: params.treasuryContractId,
+    method: "fund_treasury",
+    args: [
+      new Address(params.employer).toScVal(),
+      new Address(params.token).toScVal(),
+      nativeToScVal(BigInt(params.amount), { type: "i128" }),
+    ],
+  });
+}
+
 export async function buildCreateStreamTx(
   params: SorobanBaseParams & {
     employer: string;
     employee: string;
+    token: string;
     ratePerSecond: string | bigint;
     startTime: number;
     endTime: number;
@@ -54,31 +85,23 @@ export async function buildCreateStreamTx(
     ewaCapBps: number;
   },
 ): Promise<{ xdr: string }> {
-  const server = new rpc.Server(params.rpcUrl);
-  const account = await server.getAccount(params.employer);
-  const contract = new Contract(params.treasuryContractId);
-
-  const tx = new TransactionBuilder(account, {
-    fee: "100000",
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
     networkPassphrase: params.networkPassphrase,
-  })
-    .addOperation(
-      contract.call(
-        "create_stream",
-        new Address(params.employer).toScVal(),
-        new Address(params.employee).toScVal(),
-        nativeToScVal(BigInt(params.ratePerSecond), { type: "i128" }),
-        nativeToScVal(BigInt(params.startTime), { type: "u64" }),
-        nativeToScVal(BigInt(params.endTime), { type: "u64" }),
-        nativeToScVal(params.withholdingBps, { type: "u32" }),
-        nativeToScVal(params.ewaCapBps, { type: "u32" }),
-      ),
-    )
-    .setTimeout(120)
-    .build();
-
-  const prepared = await server.prepareTransaction(tx);
-  return { xdr: prepared.toXDR() };
+    sourceAddress: params.employer,
+    contractId: params.treasuryContractId,
+    method: "create_stream",
+    args: [
+      new Address(params.employer).toScVal(),
+      new Address(params.employee).toScVal(),
+      new Address(params.token).toScVal(),
+      nativeToScVal(BigInt(params.ratePerSecond), { type: "i128" }),
+      nativeToScVal(BigInt(params.startTime), { type: "u64" }),
+      nativeToScVal(BigInt(params.endTime), { type: "u64" }),
+      nativeToScVal(params.withholdingBps, { type: "u32" }),
+      nativeToScVal(params.ewaCapBps, { type: "u32" }),
+    ],
+  });
 }
 
 export async function buildWithdrawEarnedTx(
@@ -88,129 +111,107 @@ export async function buildWithdrawEarnedTx(
     requestedNet: string | bigint;
   },
 ): Promise<{ xdr: string }> {
-  const server = new rpc.Server(params.rpcUrl);
-  const account = await server.getAccount(params.employee);
-  const contract = new Contract(params.treasuryContractId);
-
-  const tx = new TransactionBuilder(account, {
-    fee: "100000",
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
     networkPassphrase: params.networkPassphrase,
-  })
-    .addOperation(
-      contract.call(
-        "withdraw_earned",
-        nativeToScVal(BigInt(params.streamId), { type: "u64" }),
-        nativeToScVal(BigInt(params.requestedNet), { type: "i128" }),
-      ),
-    )
-    .setTimeout(120)
-    .build();
-
-  const prepared = await server.prepareTransaction(tx);
-  return { xdr: prepared.toXDR() };
+    sourceAddress: params.employee,
+    contractId: params.treasuryContractId,
+    method: "withdraw_earned",
+    args: [
+      nativeToScVal(BigInt(params.streamId), { type: "u64" }),
+      nativeToScVal(BigInt(params.requestedNet), { type: "i128" }),
+    ],
+  });
 }
 
 export async function buildWithdrawSurplusTx(
-  params: SorobanBaseParams & { employer: string; amount: string | bigint },
+  params: SorobanBaseParams & {
+    employer: string;
+    token: string;
+    amount: string | bigint;
+  },
 ): Promise<{ xdr: string }> {
-  const server = new rpc.Server(params.rpcUrl);
-  const account = await server.getAccount(params.employer);
-  const contract = new Contract(params.treasuryContractId);
-
-  const tx = new TransactionBuilder(account, {
-    fee: "100000",
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
     networkPassphrase: params.networkPassphrase,
-  })
-    .addOperation(
-      contract.call(
-        "withdraw_surplus",
-        new Address(params.employer).toScVal(),
-        nativeToScVal(BigInt(params.amount), { type: "i128" }),
-      ),
-    )
-    .setTimeout(120)
-    .build();
-
-  const prepared = await server.prepareTransaction(tx);
-  return { xdr: prepared.toXDR() };
+    sourceAddress: params.employer,
+    contractId: params.treasuryContractId,
+    method: "withdraw_surplus",
+    args: [
+      new Address(params.employer).toScVal(),
+      new Address(params.token).toScVal(),
+      nativeToScVal(BigInt(params.amount), { type: "i128" }),
+    ],
+  });
 }
 
 export async function buildRemitTaxTx(
   params: SorobanBaseParams & {
     employer: string;
+    token: string;
     recipient: string;
     amount: string | bigint;
   },
 ): Promise<{ xdr: string }> {
-  const server = new rpc.Server(params.rpcUrl);
-  const account = await server.getAccount(params.employer);
-  const contract = new Contract(params.treasuryContractId);
-
-  const tx = new TransactionBuilder(account, {
-    fee: "100000",
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
     networkPassphrase: params.networkPassphrase,
-  })
-    .addOperation(
-      contract.call(
-        "remit_tax",
-        new Address(params.employer).toScVal(),
-        new Address(params.recipient).toScVal(),
-        nativeToScVal(BigInt(params.amount), { type: "i128" }),
-      ),
-    )
-    .setTimeout(120)
-    .build();
+    sourceAddress: params.employer,
+    contractId: params.treasuryContractId,
+    method: "remit_tax",
+    args: [
+      new Address(params.employer).toScVal(),
+      new Address(params.token).toScVal(),
+      new Address(params.recipient).toScVal(),
+      nativeToScVal(BigInt(params.amount), { type: "i128" }),
+    ],
+  });
+}
 
-  const prepared = await server.prepareTransaction(tx);
-  return { xdr: prepared.toXDR() };
+export async function buildSetTokenAllowedTx(
+  params: SorobanBaseParams & {
+    admin: string;
+    token: string;
+    allowed: boolean;
+  },
+): Promise<{ xdr: string }> {
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    sourceAddress: params.admin,
+    contractId: params.treasuryContractId,
+    method: "set_token_allowed",
+    args: [
+      new Address(params.token).toScVal(),
+      nativeToScVal(params.allowed, { type: "bool" }),
+    ],
+  });
 }
 
 export async function buildReconcileStreamTx(
   params: SorobanBaseParams & { caller: string; streamId: number | bigint },
 ): Promise<{ xdr: string }> {
-  const server = new rpc.Server(params.rpcUrl);
-  const account = await server.getAccount(params.caller);
-  const contract = new Contract(params.treasuryContractId);
-
-  const tx = new TransactionBuilder(account, {
-    fee: "100000",
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
     networkPassphrase: params.networkPassphrase,
-  })
-    .addOperation(
-      contract.call(
-        "reconcile_stream",
-        nativeToScVal(BigInt(params.streamId), { type: "u64" }),
-      ),
-    )
-    .setTimeout(120)
-    .build();
-
-  const prepared = await server.prepareTransaction(tx);
-  return { xdr: prepared.toXDR() };
+    sourceAddress: params.caller,
+    contractId: params.treasuryContractId,
+    method: "reconcile_stream",
+    args: [nativeToScVal(BigInt(params.streamId), { type: "u64" })],
+  });
 }
 
 export async function buildCancelStreamTx(
   params: SorobanBaseParams & { employer: string; streamId: number | bigint },
 ): Promise<{ xdr: string }> {
-  const server = new rpc.Server(params.rpcUrl);
-  const account = await server.getAccount(params.employer);
-  const contract = new Contract(params.treasuryContractId);
-
-  const tx = new TransactionBuilder(account, {
-    fee: "100000",
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
     networkPassphrase: params.networkPassphrase,
-  })
-    .addOperation(
-      contract.call(
-        "cancel_stream",
-        nativeToScVal(BigInt(params.streamId), { type: "u64" }),
-      ),
-    )
-    .setTimeout(120)
-    .build();
-
-  const prepared = await server.prepareTransaction(tx);
-  return { xdr: prepared.toXDR() };
+    sourceAddress: params.employer,
+    contractId: params.treasuryContractId,
+    method: "cancel_stream",
+    args: [nativeToScVal(BigInt(params.streamId), { type: "u64" })],
+  });
 }
 
 export async function buildRegisterEmployerTx(
@@ -221,28 +222,19 @@ export async function buildRegisterEmployerTx(
     metadataUri: string;
   },
 ): Promise<{ xdr: string }> {
-  const server = new rpc.Server(params.rpcUrl);
-  const account = await server.getAccount(params.owner);
-  const contract = new Contract(params.registryContractId);
-
-  const tx = new TransactionBuilder(account, {
-    fee: "100000",
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
     networkPassphrase: params.networkPassphrase,
-  })
-    .addOperation(
-      contract.call(
-        "register_employer",
-        new Address(params.owner).toScVal(),
-        nativeToScVal(params.name, { type: "string" }),
-        nativeToScVal(params.jurisdiction, { type: "string" }),
-        nativeToScVal(params.metadataUri, { type: "string" }),
-      ),
-    )
-    .setTimeout(120)
-    .build();
-
-  const prepared = await server.prepareTransaction(tx);
-  return { xdr: prepared.toXDR() };
+    sourceAddress: params.owner,
+    contractId: params.registryContractId,
+    method: "register_employer",
+    args: [
+      new Address(params.owner).toScVal(),
+      nativeToScVal(params.name, { type: "string" }),
+      nativeToScVal(params.jurisdiction, { type: "string" }),
+      nativeToScVal(params.metadataUri, { type: "string" }),
+    ],
+  });
 }
 
 export async function buildUpdateEmployerTx(
@@ -254,28 +246,42 @@ export async function buildUpdateEmployerTx(
     metadataUri: string;
   },
 ): Promise<{ xdr: string }> {
-  const server = new rpc.Server(params.rpcUrl);
-  const account = await server.getAccount(params.owner);
-  const contract = new Contract(params.registryContractId);
-
-  const tx = new TransactionBuilder(account, {
-    fee: "100000",
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
     networkPassphrase: params.networkPassphrase,
-  })
-    .addOperation(
-      contract.call(
-        "update_employer",
-        nativeToScVal(BigInt(params.employerId), { type: "u64" }),
-        nativeToScVal(params.name, { type: "string" }),
-        nativeToScVal(params.jurisdiction, { type: "string" }),
-        nativeToScVal(params.metadataUri, { type: "string" }),
-      ),
-    )
-    .setTimeout(120)
-    .build();
+    sourceAddress: params.owner,
+    contractId: params.registryContractId,
+    method: "update_employer",
+    args: [
+      nativeToScVal(BigInt(params.employerId), { type: "u64" }),
+      nativeToScVal(params.name, { type: "string" }),
+      nativeToScVal(params.jurisdiction, { type: "string" }),
+      nativeToScVal(params.metadataUri, { type: "string" }),
+    ],
+  });
+}
 
-  const prepared = await server.prepareTransaction(tx);
-  return { xdr: prepared.toXDR() };
+export async function buildVerifyEmployerTx(
+  params: RegistryBaseParams & {
+    caller: string;
+    employerId: number | bigint;
+    kybStatus: KybStatus;
+    kybHash: string;
+  },
+): Promise<{ xdr: string }> {
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    sourceAddress: params.caller,
+    contractId: params.registryContractId,
+    method: "verify_employer",
+    args: [
+      new Address(params.caller).toScVal(),
+      nativeToScVal(BigInt(params.employerId), { type: "u64" }),
+      nativeToScVal(KYB_STATUS_CODE[params.kybStatus], { type: "u32" }),
+      nativeToScVal(params.kybHash, { type: "string" }),
+    ],
+  });
 }
 
 export async function buildSetEmployerStatusTx(
@@ -285,27 +291,18 @@ export async function buildSetEmployerStatusTx(
     active: boolean;
   },
 ): Promise<{ xdr: string }> {
-  const server = new rpc.Server(params.rpcUrl);
-  const account = await server.getAccount(params.caller);
-  const contract = new Contract(params.registryContractId);
-
-  const tx = new TransactionBuilder(account, {
-    fee: "100000",
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
     networkPassphrase: params.networkPassphrase,
-  })
-    .addOperation(
-      contract.call(
-        "set_employer_status",
-        new Address(params.caller).toScVal(),
-        nativeToScVal(BigInt(params.employerId), { type: "u64" }),
-        nativeToScVal(params.active, { type: "bool" }),
-      ),
-    )
-    .setTimeout(120)
-    .build();
-
-  const prepared = await server.prepareTransaction(tx);
-  return { xdr: prepared.toXDR() };
+    sourceAddress: params.caller,
+    contractId: params.registryContractId,
+    method: "set_employer_status",
+    args: [
+      new Address(params.caller).toScVal(),
+      nativeToScVal(BigInt(params.employerId), { type: "u64" }),
+      nativeToScVal(params.active, { type: "bool" }),
+    ],
+  });
 }
 
 export async function submitSignedTx(params: {

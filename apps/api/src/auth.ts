@@ -35,6 +35,27 @@ export function createChallenge(address: string): {
   return { address, nonce, message, expiresAt };
 }
 
+export function issueSessionToken(
+  address: string,
+  secret: string,
+): { token: string; address: string; expiresAt: number } {
+  const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SEC;
+  const payload = Buffer.from(
+    JSON.stringify({ address, exp }),
+    "utf8",
+  ).toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", secret)
+    .update(payload)
+    .digest("base64url");
+
+  return {
+    token: `chronopay.${payload}.${sig}`,
+    address,
+    expiresAt: exp,
+  };
+}
+
 export function verifyChallenge(
   params: { address: string; nonce: string; signatureBase64: string },
   secret: string,
@@ -57,21 +78,7 @@ export function verifyChallenge(
     throw new Error("Invalid Ed25519 signature");
   }
 
-  const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SEC;
-  const payload = Buffer.from(
-    JSON.stringify({ address: params.address, exp }),
-    "utf8",
-  ).toString("base64url");
-  const sig = crypto
-    .createHmac("sha256", secret)
-    .update(payload)
-    .digest("base64url");
-
-  return {
-    token: `chronopay.${payload}.${sig}`,
-    address: params.address,
-    expiresAt: exp,
-  };
+  return issueSessionToken(params.address, secret);
 }
 
 export function verifyToken(

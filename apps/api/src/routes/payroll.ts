@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { Keypair } from "@stellar/stellar-sdk";
 import {
   calculateAccrual,
   generateComplianceJson,
@@ -6,6 +7,8 @@ import {
   monthlySalaryToRatePerSecond,
   type ComplianceExportRow,
 } from "@chronopay/sdk";
+import { buildSep10Challenge, verifySep10Challenge } from "@chronopay/sdk/sep10";
+import { discoverStellarToml, initiateSep24Withdraw } from "@chronopay/sdk/sep24";
 import {
   buildCancelStreamTx,
   buildCreateStreamTx,
@@ -14,7 +17,9 @@ import {
   buildRegisterEmployerTx,
   buildRemitTaxTx,
   buildSetEmployerStatusTx,
+  buildSetTokenAllowedTx,
   buildUpdateEmployerTx,
+  buildVerifyEmployerTx,
   buildWithdrawEarnedTx,
   buildWithdrawSurplusTx,
   submitSignedTx,
@@ -23,6 +28,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
   createChallenge,
+  issueSessionToken,
   requireWalletAuth,
   verifyChallenge,
 } from "../auth.js";
@@ -94,11 +100,13 @@ const PrepareSetEmployerStatusSchema = z.object({
 
 const PrepareFundSchema = z.object({
   employer: z.string().min(4),
+  token: z.string().min(4).optional(),
   amountStroops: z.string().regex(/^\d+$/),
 });
 
 const PrepareRemitTaxSchema = z.object({
   employer: z.string().min(4),
+  token: z.string().min(4).optional(),
   recipient: z.string().min(4),
   amountStroops: z.string().regex(/^\d+$/),
 });
@@ -106,6 +114,7 @@ const PrepareRemitTaxSchema = z.object({
 const PrepareCreateStreamSchema = z.object({
   employer: z.string().min(4),
   employee: z.string().min(4),
+  token: z.string().min(4).optional(),
   employeeName: z.string().min(1).max(80).optional(),
   employeeCountry: z.string().min(1).max(10).optional(),
   monthlyUsdc: z.number().positive().max(1_000_000),
@@ -113,6 +122,31 @@ const PrepareCreateStreamSchema = z.object({
   withholdingBps: z.number().int().min(0).max(5000).default(1500),
   ewaCapBps: z.number().int().min(100).max(10000).default(8000),
   startOffsetSecs: z.number().int().default(0),
+});
+
+const PrepareVerifyEmployerSchema = z.object({
+  caller: z.string().min(4),
+  employerId: z.number().int().positive(),
+  kybStatus: z.enum(["Pending", "Verified", "Rejected", "Suspended"]),
+  kybHash: z.string().max(128).default(""),
+});
+
+const PrepareSetTokenAllowedSchema = z.object({
+  admin: z.string().min(4),
+  token: z.string().min(4),
+  allowed: z.boolean(),
+});
+
+const Sep10VerifySchema = z.object({
+  transaction: z.string().min(16),
+});
+
+const Sep24WithdrawSchema = z.object({
+  anchorDomain: z.string().min(3),
+  assetCode: z.string().min(2).max(12).default("USDC"),
+  account: z.string().min(4),
+  jwtToken: z.string().min(4),
+  amount: z.string().optional(),
 });
 
 const PrepareWithdrawSchema = z.object({
@@ -911,6 +945,53 @@ export function registerPayrollRoutes(
     return { xdr, networkPassphrase: config.networkPassphrase };
   });
 
+  app.post("/api/tx/prepare-verify-employer", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    if (!config.employerRegistryContractId) {
+      return reply.code(400).send({ error: "EMPLOYER_REGISTRY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareVerifyEmployerSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const d = parsed.data;
+    if (authAddr && authAddr !== d.caller) {
+      return reply.code(403).send({ error: "forbidden_caller_mismatch" });
+    }
+    const { xdr } = await buildVerifyEmployerTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      registryContractId: config.employerRegistryContractId,
+      caller: d.caller,
+      employerId: d.employerId,
+      kybStatus: d.kybStatus,
+      kybHash: d.kybHash,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
+  app.post("/api/tx/prepare-set-token-allowed", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    if (!config.payrollTreasuryContractId) {
+      return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareSetTokenAllowedSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const d = parsed.data;
+    if (authAddr && authAddr !== d.admin) {
+      return reply.code(403).send({ error: "forbidden_admin_mismatch" });
+    }
+    const { xdr } = await buildSetTokenAllowedTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      treasuryContractId: config.payrollTreasuryContractId,
+      admin: d.admin,
+      token: d.token,
+      allowed: d.allowed,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
   app.post("/api/tx/prepare-fund", async (request, reply) => {
     const authAddr = requireWalletAuth(request, reply, config);
     if (reply.sent) return;
@@ -922,11 +1003,16 @@ export function registerPayrollRoutes(
     if (authAddr && authAddr !== parsed.data.employer) {
       return reply.code(403).send({ error: "forbidden_employer_mismatch" });
     }
+    const token = parsed.data.token ?? config.tokenContractId;
+    if (!token) {
+      return reply.code(400).send({ error: "token_contract_id_required" });
+    }
     const { xdr } = await buildFundTreasuryTx({
       rpcUrl: config.sorobanRpcUrl,
       networkPassphrase: config.networkPassphrase,
       treasuryContractId: config.payrollTreasuryContractId,
       employer: parsed.data.employer,
+      token,
       amount: parsed.data.amountStroops,
     });
     return { xdr, networkPassphrase: config.networkPassphrase };
@@ -943,11 +1029,16 @@ export function registerPayrollRoutes(
     if (authAddr && authAddr !== parsed.data.employer) {
       return reply.code(403).send({ error: "forbidden_employer_mismatch" });
     }
+    const token = parsed.data.token ?? config.tokenContractId;
+    if (!token) {
+      return reply.code(400).send({ error: "token_contract_id_required" });
+    }
     const { xdr } = await buildWithdrawSurplusTx({
       rpcUrl: config.sorobanRpcUrl,
       networkPassphrase: config.networkPassphrase,
       treasuryContractId: config.payrollTreasuryContractId,
       employer: parsed.data.employer,
+      token,
       amount: parsed.data.amountStroops,
     });
     return { xdr, networkPassphrase: config.networkPassphrase };
@@ -964,11 +1055,16 @@ export function registerPayrollRoutes(
     if (authAddr && authAddr !== parsed.data.employer) {
       return reply.code(403).send({ error: "forbidden_employer_mismatch" });
     }
+    const token = parsed.data.token ?? config.tokenContractId;
+    if (!token) {
+      return reply.code(400).send({ error: "token_contract_id_required" });
+    }
     const { xdr } = await buildRemitTaxTx({
       rpcUrl: config.sorobanRpcUrl,
       networkPassphrase: config.networkPassphrase,
       treasuryContractId: config.payrollTreasuryContractId,
       employer: parsed.data.employer,
+      token,
       recipient: parsed.data.recipient,
       amount: parsed.data.amountStroops,
     });
@@ -986,6 +1082,10 @@ export function registerPayrollRoutes(
     const d = parsed.data;
     if (authAddr && authAddr !== d.employer) {
       return reply.code(403).send({ error: "forbidden_employer_mismatch" });
+    }
+    const token = d.token ?? config.tokenContractId;
+    if (!token) {
+      return reply.code(400).send({ error: "token_contract_id_required" });
     }
     if (d.employeeName || d.employeeCountry) {
       store.savePendingStreamMetadata({
@@ -1007,6 +1107,7 @@ export function registerPayrollRoutes(
       treasuryContractId: config.payrollTreasuryContractId,
       employer: d.employer,
       employee: d.employee,
+      token,
       ratePerSecond,
       startTime,
       endTime,
@@ -1084,6 +1185,18 @@ export function registerPayrollRoutes(
   app.post("/api/tx/submit", async (request, reply) => {
     requireWalletAuth(request, reply, config);
     if (reply.sent) return;
+
+    const idemKey = request.headers["idempotency-key"];
+    if (typeof idemKey === "string" && idemKey.length > 0) {
+      const cached = store.getIdempotencyRecord(idemKey, "POST", "/api/tx/submit");
+      if (cached) {
+        return reply
+          .code(cached.statusCode)
+          .type("application/json")
+          .send(cached.responseJson);
+      }
+    }
+
     const parsed = SubmitTxSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
     const result = await submitSignedTx({
@@ -1094,7 +1207,126 @@ export function registerPayrollRoutes(
     if (result.status === "SUCCESS") {
       await indexer.pollOnce();
     }
+    if (typeof idemKey === "string" && idemKey.length > 0) {
+      store.saveIdempotencyRecord({
+        key: idemKey,
+        method: "POST",
+        path: "/api/tx/submit",
+        statusCode: 200,
+        responseJson: JSON.stringify(result),
+      });
+    }
     return result;
+  });
+
+  app.get("/healthz", async () => ({
+    ok: true,
+    service: "chronopay-api",
+    schemaVersion: store.getSchemaVersion(),
+  }));
+
+  app.get("/readyz", async (_request, reply) => {
+    const status = indexer.getStatus();
+    const schemaVersion = store.getSchemaVersion();
+    const healthy = schemaVersion >= 2 && status.consecutiveErrors < 5;
+    return reply.code(healthy ? 200 : 503).send({
+      ready: healthy,
+      schemaVersion,
+      indexer: status,
+    });
+  });
+
+  app.get("/metrics", async (_request, reply) => {
+    const employers = store.listEmployers();
+    const streams = store.listStreams();
+    const activeStreams = streams.filter((s) => s.status === "Active").length;
+    const status = indexer.getStatus();
+    const lines = [
+      `chronopay_employers_total ${employers.length}`,
+      `chronopay_streams_total ${streams.length}`,
+      `chronopay_streams_active ${activeStreams}`,
+      `chronopay_indexer_last_ledger ${status.lastLedger}`,
+      `chronopay_indexer_errors_total ${status.errorCount}`,
+    ];
+    return reply.type("text/plain; version=0.0.4").send(lines.join("\n"));
+  });
+
+  app.get("/api/auth/sep10", async (request, reply) => {
+    const query = request.query as { account?: string };
+    if (!query.account) {
+      return reply.code(400).send({ error: "account query parameter is required" });
+    }
+    try {
+      return buildSep10Challenge({
+        serverSecret: config.sep10ServerSecret,
+        clientAccount: query.account,
+        homeDomain: config.homeDomain,
+        webAuthDomain: config.webAuthDomain,
+        networkPassphrase: config.networkPassphrase,
+      });
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : "Invalid SEP-10 request",
+      });
+    }
+  });
+
+  app.post("/api/auth/sep10", async (request, reply) => {
+    const parsed = Sep10VerifySchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    try {
+      const serverPub = Keypair.fromSecret(config.sep10ServerSecret).publicKey();
+      const verified = verifySep10Challenge({
+        transactionXdr: parsed.data.transaction,
+        serverPublicKey: serverPub,
+        homeDomain: config.homeDomain,
+        webAuthDomain: config.webAuthDomain,
+        networkPassphrase: config.networkPassphrase,
+      });
+      return issueSessionToken(verified.clientAccount, config.sessionSecret);
+    } catch (err) {
+      return reply.code(401).send({
+        error: err instanceof Error ? err.message : "SEP-10 verification failed",
+      });
+    }
+  });
+
+  app.get("/api/anchors/toml", async (request, reply) => {
+    const query = request.query as { domain?: string };
+    if (!query.domain) {
+      return reply.code(400).send({ error: "domain query parameter is required" });
+    }
+    try {
+      return await discoverStellarToml(query.domain);
+    } catch (err) {
+      return reply.code(502).send({
+        error: err instanceof Error ? err.message : "Failed to discover anchor",
+      });
+    }
+  });
+
+  app.post("/api/anchors/sep24/withdraw", async (request, reply) => {
+    requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    const parsed = Sep24WithdrawSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    try {
+      const toml = await discoverStellarToml(parsed.data.anchorDomain);
+      if (!toml.transferServerSep24) {
+        return reply.code(400).send({ error: "Anchor does not advertise TRANSFER_SERVER_SEP0024" });
+      }
+      return await initiateSep24Withdraw({
+        transferServerUrl: toml.transferServerSep24,
+        assetCode: parsed.data.assetCode,
+        account: parsed.data.account,
+        jwtToken: parsed.data.jwtToken,
+        amount: parsed.data.amount,
+      });
+    } catch (err) {
+      return reply.code(502).send({
+        error: err instanceof Error ? err.message : "SEP-24 withdraw initiation failed",
+      });
+    }
   });
 
   app.get("/api/withdrawals", async () => ({

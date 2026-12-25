@@ -1,7 +1,7 @@
 {
   "name": "@chronopay/sdk",
   "version": "0.1.0",
-  "description": "ChronoPay earned wage access math, compliance exporters, and Soroban transaction builders",
+  "description": "ChronoPay earned wage access math, compliance exporters, SEP-10/24/31, and Soroban transaction builders",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -13,6 +13,14 @@
     "./soroban": {
       "types": "./dist/soroban.d.ts",
       "import": "./dist/soroban.js"
+    },
+    "./sep10": {
+      "types": "./dist/sep10.d.ts",
+      "import": "./dist/sep10.js"
+    },
+    "./sep24": {
+      "types": "./dist/sep24.d.ts",
+      "import": "./dist/sep24.js"
     }
   },
   "scripts": {
@@ -24,6 +32,7 @@
     "@stellar/stellar-sdk": "^17.4.0"
   },
   "devDependencies": {
+    "@types/node": "^22.13.10",
     "typescript": "^5.8.2",
     "vitest": "^3.0.8"
   }

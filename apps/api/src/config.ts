@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { Keypair } from "@stellar/stellar-sdk";
 
 const NATIVE_TESTNET_XLM_SAC =
   "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
@@ -18,6 +19,11 @@ export interface AppConfig {
   seedDemo: boolean;
   authRequired: boolean;
   sessionSecret: string;
+  sep10ServerSecret: string;
+  homeDomain: string;
+  webAuthDomain: string;
+  rateLimitMax: number;
+  rateLimitWindowMs: number;
 }
 
 export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
@@ -50,6 +56,12 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     authRequired: process.env.AUTH_REQUIRED === "true",
     sessionSecret:
       process.env.SESSION_SECRET ?? crypto.randomBytes(32).toString("hex"),
+    sep10ServerSecret:
+      process.env.SEP10_SERVER_SECRET ?? Keypair.random().secret(),
+    homeDomain: process.env.CHRONOPAY_HOME_DOMAIN ?? "chronopay.dev",
+    webAuthDomain: process.env.CHRONOPAY_WEB_AUTH_DOMAIN ?? "localhost:4020",
+    rateLimitMax: Number(process.env.RATE_LIMIT_MAX ?? 120),
+    rateLimitWindowMs: Number(process.env.RATE_LIMIT_WINDOW_MS ?? 60_000),
     ...overrides,
   };
 }

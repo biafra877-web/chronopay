@@ -7,6 +7,8 @@ export interface Employer {
   deposited: string;
   reserved: string;
   tax_withheld: string;
+  kyb_status?: string;
+  kyb_hash?: string;
   active: number;
 }
 

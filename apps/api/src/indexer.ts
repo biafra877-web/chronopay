@@ -17,6 +17,8 @@ export interface IndexerStatus {
   treasuryContractId: string;
   lastPollAt: number | null;
   lastError: string | null;
+  errorCount: number;
+  consecutiveErrors: number;
 }
 
 export interface RawSorobanEvent {
@@ -110,6 +112,16 @@ export function projectDecodedEvent(
       store.projectEmployerStatus({
         employerId,
         active: Boolean(p.active),
+      });
+    } else if (kind === "kyb" && employerId > 0) {
+      const rawStatus = p.kyb_status ?? p.kybStatus;
+      const kybStatus = Array.isArray(rawStatus)
+        ? String(rawStatus[0] ?? "Pending")
+        : String(rawStatus ?? "Pending");
+      store.projectEmployerKyb({
+        employerId,
+        kybStatus,
+        kybHash: String(p.kyb_hash ?? p.kybHash ?? ""),
       });
     }
     return;
@@ -207,6 +219,8 @@ export class SorobanIndexer {
   private running = false;
   private lastPollAt: number | null = null;
   private lastError: string | null = null;
+  private errorCount = 0;
+  private consecutiveErrors = 0;
   private activePoll: Promise<number> | null = null;
 
   constructor(
@@ -257,6 +271,8 @@ export class SorobanIndexer {
         this.config.payrollTreasuryContractId || "sandbox-local-treasury",
       lastPollAt: this.lastPollAt,
       lastError: this.lastError,
+      errorCount: this.errorCount,
+      consecutiveErrors: this.consecutiveErrors,
     };
   }
 
@@ -433,23 +449,28 @@ export class SorobanIndexer {
           }
         }
 
-        for (const employer of employersSeen) {
-          try {
-            const t = (await this.simulateContractRead(
-              server,
-              this.config.payrollTreasuryContractId,
-              "get_treasury",
-              [nativeToScVal(employer, { type: "address" })],
-            )) as Record<string, unknown>;
-            this.store.upsertHydratedTreasury({
-              employer,
-              deposited: String(t.deposited ?? "0"),
-              reserved: String(t.reserved ?? "0"),
-              taxWithheld: String(t.tax_withheld ?? "0"),
-              timestamp: now,
-            });
-          } catch {
-            // Skip treasury read error
+        if (this.config.tokenContractId) {
+          for (const employer of employersSeen) {
+            try {
+              const t = (await this.simulateContractRead(
+                server,
+                this.config.payrollTreasuryContractId,
+                "get_treasury",
+                [
+                  nativeToScVal(employer, { type: "address" }),
+                  nativeToScVal(this.config.tokenContractId, { type: "address" }),
+                ],
+              )) as Record<string, unknown>;
+              this.store.upsertHydratedTreasury({
+                employer,
+                deposited: String(t.deposited ?? "0"),
+                reserved: String(t.reserved ?? "0"),
+                taxWithheld: String(t.tax_withheld ?? "0"),
+                timestamp: now,
+              });
+            } catch {
+              // Skip treasury read error
+            }
           }
         }
       }
@@ -553,9 +574,12 @@ export class SorobanIndexer {
         this.store.setIndexerCursor("last_ledger", String(nextCursor));
       }
       this.lastError = null;
+      this.consecutiveErrors = 0;
       return totalInserted;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
+      this.errorCount += 1;
+      this.consecutiveErrors += 1;
       return 0;
     }
   }

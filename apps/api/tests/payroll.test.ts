@@ -472,4 +472,70 @@ describe("ChronoPay API & XDR Indexer", () => {
     expect(p1).toBe(0);
     expect(p2).toBe(0);
   });
+
+  it("supports SEP-10 web auth, health/ready/metrics probes, and rate limiting", async () => {
+    const { Networks, TransactionBuilder } = await import("@stellar/stellar-sdk");
+    srv = await buildServer({
+      dbPath: ":memory:",
+      seedDemo: true,
+      authRequired: true,
+      rateLimitMax: 10,
+      rateLimitWindowMs: 60_000,
+    });
+    const { app } = srv;
+
+    // 1. Health, readiness, and Prometheus metrics
+    const health = await app.inject({ method: "GET", url: "/healthz" });
+    expect(health.statusCode).toBe(200);
+    expect(health.json().schemaVersion).toBeGreaterThanOrEqual(2);
+
+    const ready = await app.inject({ method: "GET", url: "/readyz" });
+    expect(ready.statusCode).toBe(200);
+    expect(ready.json().ready).toBe(true);
+
+    const metrics = await app.inject({ method: "GET", url: "/metrics" });
+    expect(metrics.statusCode).toBe(200);
+    expect(metrics.body).toContain("chronopay_employers_total");
+
+    // 2. SEP-10 challenge + sign + verify -> usable session token
+    const clientKp = Keypair.random();
+    const sep10Get = await app.inject({
+      method: "GET",
+      url: `/api/auth/sep10?account=${clientKp.publicKey()}`,
+    });
+    expect(sep10Get.statusCode).toBe(200);
+    const { transaction } = sep10Get.json();
+
+    const tx = TransactionBuilder.fromXDR(transaction, Networks.TESTNET);
+    tx.sign(clientKp);
+
+    const sep10Post = await app.inject({
+      method: "POST",
+      url: "/api/auth/sep10",
+      payload: { transaction: tx.toXDR() },
+    });
+    expect(sep10Post.statusCode).toBe(200);
+    const { token, address } = sep10Post.json();
+    expect(address).toBe(clientKp.publicKey());
+    expect(token).toContain("chronopay.");
+
+    // Token works on authenticated route
+    const comp = await app.inject({
+      method: "GET",
+      url: "/api/compliance/export?format=json",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(comp.statusCode).toBe(200);
+
+    // 3. Rate limiter triggers 429 after rateLimitMax non-health requests
+    let got429 = false;
+    for (let i = 0; i < 12; i++) {
+      const r = await app.inject({ method: "GET", url: "/api/employers" });
+      if (r.statusCode === 429) {
+        got429 = true;
+        break;
+      }
+    }
+    expect(got429).toBe(true);
+  });
 });

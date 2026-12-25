@@ -9,4 +9,5 @@ pub enum EmployerError {
     EmployerNotFound = 3,
     Unauthorized = 4,
     AlreadyRegistered = 5,
+    KybNotVerified = 6,
 }

@@ -21,26 +21,27 @@ pub fn compute_accrual(stream: &Stream, now: u64) -> AccrualSnapshot {
     } else {
         stream.end_time
     };
-    let elapsed_secs = effective_time - stream.start_time;
-    let raw_gross = (elapsed_secs as i128) * stream.rate_per_second;
+    let elapsed_secs = effective_time.saturating_sub(stream.start_time);
+    let raw_gross = (elapsed_secs as i128).saturating_mul(stream.rate_per_second);
     let gross_accrued = if raw_gross < stream.total_allocation {
         raw_gross
     } else {
         stream.total_allocation
     };
 
-    let tax_accrued = (gross_accrued * (stream.withholding_bps as i128)) / BPS_DENOMINATOR;
-    let net_accrued = gross_accrued - tax_accrued;
+    let tax_accrued =
+        gross_accrued.saturating_mul(stream.withholding_bps as i128) / BPS_DENOMINATOR;
+    let net_accrued = gross_accrued.saturating_sub(tax_accrued);
 
     // Mid-period draws are capped by ewa_cap_bps; once period ends, 100% of net_accrued unlocks.
     let unlocked_net = if now < stream.end_time {
-        (net_accrued * (stream.ewa_cap_bps as i128)) / BPS_DENOMINATOR
+        net_accrued.saturating_mul(stream.ewa_cap_bps as i128) / BPS_DENOMINATOR
     } else {
         net_accrued
     };
 
     let withdrawable_net = if unlocked_net > stream.net_withdrawn {
-        unlocked_net - stream.net_withdrawn
+        unlocked_net.saturating_sub(stream.net_withdrawn)
     } else {
         0
     };

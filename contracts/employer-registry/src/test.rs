@@ -3,11 +3,11 @@
 use super::*;
 use soroban_sdk::{testutils::Address as _, Address, Env, String};
 
-fn setup(env: &Env) -> (EmployerRegistryContractClient<'_>, Address) {
+fn setup(env: &Env, require_kyb: bool) -> (EmployerRegistryContractClient<'_>, Address) {
     let id = env.register(EmployerRegistryContract, ());
     let client = EmployerRegistryContractClient::new(env, &id);
     let admin = Address::generate(env);
-    client.initialize(&admin);
+    client.initialize(&admin, &require_kyb);
     (client, admin)
 }
 
@@ -16,7 +16,7 @@ fn test_register_and_update_employer() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (client, _admin) = setup(&env);
+    let (client, _admin) = setup(&env, false);
     let owner = Address::generate(&env);
     let name = String::from_str(&env, "Acme Global Ltd");
     let jur = String::from_str(&env, "US-DE");
@@ -37,12 +37,64 @@ fn test_register_and_update_employer() {
 }
 
 #[test]
+fn test_kyb_gated_onboarding_and_verifier_role() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, admin) = setup(&env, true);
+    let verifier = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let stranger = Address::generate(&env);
+
+    client.set_verifier(&verifier);
+
+    let id = client.register_employer(
+        &owner,
+        &String::from_str(&env, "GlobalCo"),
+        &String::from_str(&env, "US-DE"),
+        &String::from_str(&env, "https://global.example"),
+    );
+
+    // Pending KYB: inactive and owner cannot self-activate
+    assert!(!client.is_active(&id));
+    assert!(!client.is_owner_active(&owner));
+    assert!(client.try_set_employer_status(&owner, &id, &true).is_err());
+
+    // Stranger cannot verify
+    let kyb_hash = String::from_str(&env, "sha256:abc123");
+    assert!(client
+        .try_verify_employer(&stranger, &id, &KybStatus::Verified, &kyb_hash)
+        .is_err());
+
+    // Delegated verifier approves KYB -> employer becomes active
+    client.verify_employer(&verifier, &id, &KybStatus::Verified, &kyb_hash);
+    assert!(client.is_active(&id));
+    assert!(client.is_owner_active(&owner));
+
+    // Owner can self-pause and re-activate once verified
+    client.set_employer_status(&owner, &id, &false);
+    assert!(!client.is_active(&id));
+    client.set_employer_status(&owner, &id, &true);
+    assert!(client.is_active(&id));
+
+    // Admin suspends KYB -> employer inactive and cannot self-activate
+    client.verify_employer(
+        &admin,
+        &id,
+        &KybStatus::Suspended,
+        &String::from_str(&env, "sha256:suspended"),
+    );
+    assert!(!client.is_active(&id));
+    assert!(client.try_set_employer_status(&owner, &id, &true).is_err());
+}
+
+#[test]
 fn test_double_init_and_status_auth() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (client, admin) = setup(&env);
-    assert!(client.try_initialize(&admin).is_err());
+    let (client, admin) = setup(&env, false);
+    assert!(client.try_initialize(&admin, &false).is_err());
 
     let owner = Address::generate(&env);
     let stranger = Address::generate(&env);

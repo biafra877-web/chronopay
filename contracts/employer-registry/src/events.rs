@@ -1,4 +1,6 @@
-use soroban_sdk::{contractevent, Address, Env, String};
+use soroban_sdk::{contractevent, Address, BytesN, Env, String};
+
+use crate::types::KybStatus;
 
 #[contractevent(topics = ["emp", "new"])]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -25,6 +27,21 @@ pub struct EmployerStatusChanged {
     #[topic]
     pub employer_id: u64,
     pub active: bool,
+}
+
+#[contractevent(topics = ["emp", "kyb"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmployerKybUpdated {
+    #[topic]
+    pub employer_id: u64,
+    pub kyb_status: KybStatus,
+    pub kyb_hash: String,
+}
+
+#[contractevent(topics = ["emp", "upgrade"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgraded {
+    pub wasm_hash: BytesN<32>,
 }
 
 pub fn emit_employer_registered(
@@ -56,6 +73,22 @@ pub fn emit_employer_status(env: &Env, employer_id: u64, active: bool) {
     EmployerStatusChanged {
         employer_id,
         active,
+    }
+    .publish(env);
+}
+
+pub fn emit_employer_kyb(env: &Env, employer_id: u64, kyb_status: KybStatus, kyb_hash: &String) {
+    EmployerKybUpdated {
+        employer_id,
+        kyb_status,
+        kyb_hash: kyb_hash.clone(),
+    }
+    .publish(env);
+}
+
+pub fn emit_contract_upgraded(env: &Env, wasm_hash: &BytesN<32>) {
+    ContractUpgraded {
+        wasm_hash: wasm_hash.clone(),
     }
     .publish(env);
 }

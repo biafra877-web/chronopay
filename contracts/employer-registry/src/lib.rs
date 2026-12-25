@@ -8,9 +8,9 @@ mod types;
 mod test;
 
 pub use errors::EmployerError;
-pub use types::{DataKey, Employer};
+pub use types::{DataKey, Employer, KybStatus};
 
-use soroban_sdk::{contract, contractimpl, Address, Env, String};
+use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, String};
 
 const INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280;
 const INSTANCE_BUMP_AMOUNT: u32 = 518_400;
@@ -22,14 +22,45 @@ pub struct EmployerRegistryContract;
 
 #[contractimpl]
 impl EmployerRegistryContract {
-    pub fn initialize(env: Env, admin: Address) -> Result<(), EmployerError> {
+    pub fn initialize(env: Env, admin: Address, require_kyb: bool) -> Result<(), EmployerError> {
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(EmployerError::AlreadyInitialized);
         }
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::Verifier, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::RequireKyb, &require_kyb);
         env.storage().instance().set(&DataKey::NextId, &1u64);
         extend_instance(&env);
+        Ok(())
+    }
+
+    pub fn set_verifier(env: Env, verifier: Address) -> Result<(), EmployerError> {
+        let admin = read_admin(&env)?;
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Verifier, &verifier);
+        extend_instance(&env);
+        Ok(())
+    }
+
+    pub fn set_require_kyb(env: Env, require_kyb: bool) -> Result<(), EmployerError> {
+        let admin = read_admin(&env)?;
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::RequireKyb, &require_kyb);
+        extend_instance(&env);
+        Ok(())
+    }
+
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), EmployerError> {
+        let admin = read_admin(&env)?;
+        admin.require_auth();
+        env.deployer()
+            .update_current_contract(soroban_sdk::ContractExecutable::Wasm(new_wasm_hash.clone()));
+        events::emit_contract_upgraded(&env, &new_wasm_hash);
         Ok(())
     }
 
@@ -50,6 +81,12 @@ impl EmployerRegistryContract {
 
         let id: u64 = env.storage().instance().get(&DataKey::NextId).unwrap_or(1);
         let now = env.ledger().timestamp();
+        let require_kyb = is_kyb_required(&env);
+        let (kyb_status, active) = if require_kyb {
+            (KybStatus::Pending, false)
+        } else {
+            (KybStatus::Verified, true)
+        };
 
         let employer = Employer {
             id,
@@ -57,7 +94,9 @@ impl EmployerRegistryContract {
             name: name.clone(),
             jurisdiction: jurisdiction.clone(),
             metadata_uri,
-            active: true,
+            kyb_status,
+            kyb_hash: String::from_str(&env, ""),
+            active,
             created_at: now,
             updated_at: now,
         };
@@ -74,6 +113,46 @@ impl EmployerRegistryContract {
 
         events::emit_employer_registered(&env, id, &owner, &name, &jurisdiction);
         Ok(id)
+    }
+
+    pub fn verify_employer(
+        env: Env,
+        caller: Address,
+        employer_id: u64,
+        kyb_status: KybStatus,
+        kyb_hash: String,
+    ) -> Result<(), EmployerError> {
+        let admin = read_admin(&env)?;
+        let verifier: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Verifier)
+            .unwrap_or_else(|| admin.clone());
+
+        if caller != admin && caller != verifier {
+            return Err(EmployerError::Unauthorized);
+        }
+        caller.require_auth();
+
+        let key = DataKey::Employer(employer_id);
+        let mut emp: Employer = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EmployerError::EmployerNotFound)?;
+
+        emp.kyb_status = kyb_status;
+        emp.kyb_hash = kyb_hash.clone();
+        emp.active = kyb_status == KybStatus::Verified;
+        emp.updated_at = env.ledger().timestamp();
+
+        env.storage().persistent().set(&key, &emp);
+        extend_persistent(&env, &key);
+        extend_instance(&env);
+
+        events::emit_employer_kyb(&env, employer_id, kyb_status, &kyb_hash);
+        events::emit_employer_status(&env, employer_id, emp.active);
+        Ok(())
     }
 
     pub fn update_employer(
@@ -111,11 +190,7 @@ impl EmployerRegistryContract {
         employer_id: u64,
         active: bool,
     ) -> Result<(), EmployerError> {
-        let admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(EmployerError::NotInitialized)?;
+        let admin = read_admin(&env)?;
 
         let key = DataKey::Employer(employer_id);
         let mut emp: Employer = env
@@ -128,6 +203,10 @@ impl EmployerRegistryContract {
             return Err(EmployerError::Unauthorized);
         }
         caller.require_auth();
+
+        if active && is_kyb_required(&env) && emp.kyb_status != KybStatus::Verified {
+            return Err(EmployerError::KybNotVerified);
+        }
 
         emp.active = active;
         emp.updated_at = env.ledger().timestamp();
@@ -160,10 +239,11 @@ impl EmployerRegistryContract {
 
     pub fn is_active(env: Env, employer_id: u64) -> bool {
         let key = DataKey::Employer(employer_id);
+        let require_kyb = is_kyb_required(&env);
         env.storage()
             .persistent()
             .get::<_, Employer>(&key)
-            .map(|e| e.active)
+            .map(|e| e.active && (!require_kyb || e.kyb_status == KybStatus::Verified))
             .unwrap_or(false)
     }
 
@@ -181,11 +261,25 @@ impl EmployerRegistryContract {
     }
 }
 
+fn read_admin(env: &Env) -> Result<Address, EmployerError> {
+    env.storage()
+        .instance()
+        .get(&DataKey::Admin)
+        .ok_or(EmployerError::NotInitialized)
+}
+
 fn ensure_initialized(env: &Env) -> Result<(), EmployerError> {
     if !env.storage().instance().has(&DataKey::Admin) {
         return Err(EmployerError::NotInitialized);
     }
     Ok(())
+}
+
+fn is_kyb_required(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::RequireKyb)
+        .unwrap_or(true)
 }
 
 fn extend_instance(env: &Env) {

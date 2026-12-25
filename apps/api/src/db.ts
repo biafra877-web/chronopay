@@ -198,6 +198,122 @@ export class PayrollStore {
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_chain_events_event_id ON chain_events(event_id)",
     );
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS employer_treasuries (
+        employer_address TEXT NOT NULL,
+        token_address TEXT NOT NULL,
+        deposited TEXT NOT NULL DEFAULT '0',
+        reserved TEXT NOT NULL DEFAULT '0',
+        tax_withheld TEXT NOT NULL DEFAULT '0',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (employer_address, token_address)
+      );
+
+      CREATE TABLE IF NOT EXISTS idempotency_keys (
+        key TEXT PRIMARY KEY,
+        method TEXT NOT NULL,
+        path TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        response_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+    `);
+
+    const applyColumn = (sql: string) => {
+      try {
+        this.db.exec(sql);
+      } catch {
+        // Column already exists
+      }
+    };
+    applyColumn(
+      "ALTER TABLE employers ADD COLUMN kyb_status TEXT NOT NULL DEFAULT 'Verified'",
+    );
+    applyColumn(
+      "ALTER TABLE employers ADD COLUMN kyb_hash TEXT NOT NULL DEFAULT ''",
+    );
+    applyColumn(
+      "ALTER TABLE streams ADD COLUMN token_address TEXT NOT NULL DEFAULT ''",
+    );
+
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+      )
+      .run(1, "v1_base_schema", now);
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+      )
+      .run(2, "v2_kyb_multitoken_idempotency", now);
+  }
+
+  getSchemaVersion(): number {
+    const row = this.db
+      .prepare("SELECT MAX(version) as v FROM schema_migrations")
+      .get() as { v: number | null } | undefined;
+    return row?.v ?? 0;
+  }
+
+  getIdempotencyRecord(
+    key: string,
+    method: string,
+    path: string,
+  ): { statusCode: number; responseJson: string } | null {
+    const row = this.db
+      .prepare(
+        "SELECT status_code, response_json FROM idempotency_keys WHERE key = ? AND method = ? AND path = ?",
+      )
+      .get(key, method, path) as
+      | { status_code: number; response_json: string }
+      | undefined;
+    if (!row) return null;
+    return {
+      statusCode: row.status_code,
+      responseJson: row.response_json,
+    };
+  }
+
+  saveIdempotencyRecord(input: {
+    key: string;
+    method: string;
+    path: string;
+    statusCode: number;
+    responseJson: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO idempotency_keys (key, method, path, status_code, response_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.key,
+        input.method,
+        input.path,
+        input.statusCode,
+        input.responseJson,
+        Math.floor(Date.now() / 1000),
+      );
+  }
+
+  projectEmployerKyb(input: {
+    employerId: number;
+    kybStatus: string;
+    kybHash: string;
+  }): void {
+    this.db
+      .prepare(
+        "UPDATE employers SET kyb_status = ?, kyb_hash = ? WHERE chain_employer_id = ? OR id = ?",
+      )
+      .run(input.kybStatus, input.kybHash, input.employerId, input.employerId);
   }
 
   transaction<T>(fn: () => T): T {
