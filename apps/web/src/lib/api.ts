@@ -256,18 +256,33 @@ export const api = {
       "/api/tx/prepare-set-employer-status",
       { method: "POST", body: JSON.stringify(payload) },
     ),
-  prepareFund: (payload: { employer: string; amountStroops: string }) =>
+  prepareVerifyEmployer: (payload: {
+    caller: string;
+    employerId: number;
+    kybStatus: "Pending" | "Verified" | "Rejected" | "Suspended";
+    kybHash?: string;
+  }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-verify-employer",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  prepareFund: (payload: { employer: string; token?: string; amountStroops: string }) =>
     requestJson<{ xdr: string; networkPassphrase: string }>("/api/tx/prepare-fund", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  prepareWithdrawSurplus: (payload: { employer: string; amountStroops: string }) =>
+  prepareWithdrawSurplus: (payload: {
+    employer: string;
+    token?: string;
+    amountStroops: string;
+  }) =>
     requestJson<{ xdr: string; networkPassphrase: string }>(
       "/api/tx/prepare-withdraw-surplus",
       { method: "POST", body: JSON.stringify(payload) },
     ),
   prepareRemitTax: (payload: {
     employer: string;
+    token?: string;
     recipient: string;
     amountStroops: string;
   }) =>
@@ -278,6 +293,7 @@ export const api = {
   prepareCreateStream: (payload: {
     employer: string;
     employee: string;
+    token?: string;
     employeeName?: string;
     employeeCountry?: string;
     monthlyUsdc: number;
@@ -311,6 +327,28 @@ export const api = {
   submitTx: (signedXdr: string) =>
     requestJson<{ hash: string; status: string; ledger?: number }>("/api/tx/submit", {
       method: "POST",
+      headers: {
+        "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? String(Date.now()),
+      },
       body: JSON.stringify({ signedXdr }),
     }),
+  discoverAnchorToml: (domain: string) =>
+    requestJson<{
+      homeDomain: string;
+      webAuthEndpoint?: string;
+      transferServerSep24?: string;
+      directPaymentServer?: string;
+      signingKey?: string;
+    }>(`/api/anchors/toml?domain=${encodeURIComponent(domain)}`),
+  initiateSep24Withdraw: (payload: {
+    anchorDomain: string;
+    assetCode: string;
+    account: string;
+    jwtToken: string;
+    amount?: string;
+  }) =>
+    requestJson<{ type: string; url: string; id: string }>(
+      "/api/anchors/sep24/withdraw",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
 };

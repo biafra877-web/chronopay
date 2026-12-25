@@ -33,6 +33,13 @@ export function EmployeePortal({
   const [customUsdc, setCustomUsdc] = useState("");
   const [busy, setBusy] = useState(false);
   const [receipt, setReceipt] = useState<{ text: string; type: "success" | "error" } | null>(null);
+  const [anchorDomain, setAnchorDomain] = useState("testanchor.stellar.org");
+  const [anchorInfo, setAnchorInfo] = useState<{
+    transferServerSep24?: string;
+    webAuthEndpoint?: string;
+  } | null>(null);
+  const [anchorJwt, setAnchorJwt] = useState("");
+  const [anchorStatus, setAnchorStatus] = useState<string | null>(null);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -256,6 +263,83 @@ export function EmployeePortal({
             <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
             <span className="break-all">{receipt.text}</span>
           </div>
+        )}
+      </div>
+
+      <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/50 p-5">
+        <div className="flex items-center justify-between">
+          <div>
+            <h3 className="text-sm font-semibold text-white">
+              SEP-24 Anchor Fiat Off-Ramp
+            </h3>
+            <p className="text-xs text-slate-400">
+              Discover a Stellar anchor&apos;s `stellar.toml` and launch an interactive fiat cash-out.
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <input
+            type="text"
+            value={anchorDomain}
+            onChange={(e) => setAnchorDomain(e.target.value)}
+            placeholder="testanchor.stellar.org"
+            className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+          />
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                setAnchorStatus(null);
+                const info = await api.discoverAnchorToml(anchorDomain);
+                setAnchorInfo(info);
+                setAnchorStatus(
+                  info.transferServerSep24
+                    ? `Discovered SEP-24 server: ${info.transferServerSep24}`
+                    : "Anchor found, but no TRANSFER_SERVER_SEP0024 advertised.",
+                );
+              } catch (err) {
+                setAnchorStatus(err instanceof Error ? err.message : "Anchor discovery failed");
+              }
+            }}
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+          >
+            Discover Anchor
+          </button>
+        </div>
+        {anchorInfo?.transferServerSep24 && (
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <input
+              type="text"
+              value={anchorJwt}
+              onChange={(e) => setAnchorJwt(e.target.value)}
+              placeholder="Anchor SEP-10 JWT (Bearer token)"
+              className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+            />
+            <button
+              type="button"
+              disabled={!anchorJwt.trim()}
+              onClick={async () => {
+                try {
+                  const res = await api.initiateSep24Withdraw({
+                    anchorDomain,
+                    assetCode: tokenSymbol,
+                    account: wallet?.address ?? stream.employee_address,
+                    jwtToken: anchorJwt.trim(),
+                  });
+                  setAnchorStatus(`Interactive off-ramp ready (id: ${res.id}): ${res.url}`);
+                  window.open(res.url, "_blank", "noopener,noreferrer");
+                } catch (err) {
+                  setAnchorStatus(err instanceof Error ? err.message : "SEP-24 withdraw failed");
+                }
+              }}
+              className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
+            >
+              Launch Off-Ramp
+            </button>
+          </div>
+        )}
+        {anchorStatus && (
+          <p className="break-all text-xs text-slate-300">{anchorStatus}</p>
         )}
       </div>
     </div>

@@ -430,6 +430,7 @@ export function EmployerTreasury({
         <div className="flex items-center gap-3">
           <Building2 className="h-4 w-4 text-cyan-400" />
           <select
+            aria-label="Active employer"
             value={employer?.id ?? ""}
             onChange={(e) => setSelectedEmpId(Number(e.target.value))}
             className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-white"
@@ -445,6 +446,17 @@ export function EmployerTreasury({
               ))
             )}
           </select>
+          {employer && (
+            <span
+              className={`rounded-full px-2.5 py-0.5 text-xs font-medium ring-1 ${
+                (employer.kyb_status ?? "Verified") === "Verified"
+                  ? "bg-emerald-500/10 text-emerald-300 ring-emerald-500/30"
+                  : "bg-amber-500/10 text-amber-300 ring-amber-500/30"
+              }`}
+            >
+              KYB: {employer.kyb_status ?? "Verified"}
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {mode === "soroban-rpc" && employer && (
