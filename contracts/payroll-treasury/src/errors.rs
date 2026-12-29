@@ -22,4 +22,10 @@ pub enum PayrollError {
     InsufficientTaxWithheld = 16,
     TokenNotAllowed = 17,
     ArithmeticOverflow = 18,
+    YieldVaultNotConfigured = 19,
+    InsufficientLiquidBalance = 20,
+    InsufficientYieldPrincipal = 21,
+    YieldVaultInUse = 22,
+    BatchTooLarge = 23,
+    EmptyBatch = 24,
 }

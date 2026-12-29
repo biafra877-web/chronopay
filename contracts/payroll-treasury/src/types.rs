@@ -26,6 +26,16 @@ pub struct EmployerTreasury {
     pub deposited: i128,
     pub reserved: i128,
     pub tax_withheld: i128,
+    pub yield_principal: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldSummary {
+    pub vault: Option<Address>,
+    pub principal: i128,
+    pub estimated_yield: i128,
+    pub total_vault_principal: i128,
 }
 
 #[contracttype]
@@ -48,6 +58,17 @@ pub struct Stream {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamSpec {
+    pub employee: Address,
+    pub rate_per_second: i128,
+    pub start_time: u64,
+    pub end_time: u64,
+    pub withholding_bps: u32,
+    pub ewa_cap_bps: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AccrualSnapshot {
     pub elapsed_secs: u64,
     pub gross_accrued: i128,
@@ -66,4 +87,6 @@ pub enum DataKey {
     AllowedToken(Address),
     Treasury(Address, Address),
     Stream(u64),
+    YieldVault(Address),
+    TotalYieldPrincipal(Address),
 }

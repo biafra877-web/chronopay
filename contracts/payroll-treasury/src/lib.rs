@@ -10,12 +10,16 @@ mod test;
 
 pub use errors::PayrollError;
 pub use math::compute_accrual;
-pub use types::{AccrualSnapshot, Config, DataKey, EmployerTreasury, Stream, StreamStatus};
+pub use types::{
+    AccrualSnapshot, Config, DataKey, EmployerTreasury, Stream, StreamSpec, StreamStatus,
+    YieldSummary,
+};
 
-use soroban_sdk::{contract, contractimpl, token, Address, BytesN, Env, IntoVal, Symbol};
+use soroban_sdk::{contract, contractimpl, token, Address, BytesN, Env, IntoVal, Symbol, Vec};
 
 const MAX_PROTOCOL_FEE_BPS: u32 = 500; // 5.00%
 const MAX_BPS: u32 = 10_000;
+const MAX_BATCH_SIZE: u32 = 50;
 const INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280;
 const INSTANCE_BUMP_AMOUNT: u32 = 518_400;
 const PERSISTENT_LIFETIME_THRESHOLD: u32 = 518_400;
@@ -202,6 +206,8 @@ impl PayrollTreasuryContract {
             return Err(PayrollError::InsufficientSurplus);
         }
 
+        ensure_liquid(&env, &employer, &token, &mut treasury, amount)?;
+
         let token_client = token::Client::new(&env, &token);
         token_client.transfer(&env.current_contract_address(), &employer, &amount);
 
@@ -235,6 +241,8 @@ impl PayrollTreasuryContract {
         if amount > treasury.tax_withheld {
             return Err(PayrollError::InsufficientTaxWithheld);
         }
+
+        ensure_liquid(&env, &employer, &token, &mut treasury, amount)?;
 
         let token_client = token::Client::new(&env, &token);
         token_client.transfer(&env.current_contract_address(), &recipient, &amount);
@@ -356,6 +364,142 @@ impl PayrollTreasuryContract {
         Ok(stream_id)
     }
 
+    pub fn create_streams_batch(
+        env: Env,
+        employer: Address,
+        token: Address,
+        specs: Vec<StreamSpec>,
+    ) -> Result<Vec<u64>, PayrollError> {
+        let len = specs.len();
+        if len == 0 {
+            return Err(PayrollError::EmptyBatch);
+        }
+        if len > MAX_BATCH_SIZE {
+            return Err(PayrollError::BatchTooLarge);
+        }
+
+        let config = read_config(&env)?;
+        ensure_not_paused(&config)?;
+        ensure_token_allowed(&env, &token)?;
+        ensure_employer_active(&env, &config, &employer)?;
+        employer.require_auth();
+
+        let mut batch_allocation: i128 = 0;
+        for spec in specs.iter() {
+            if spec.rate_per_second <= 0 || spec.end_time <= spec.start_time {
+                return Err(PayrollError::InvalidSchedule);
+            }
+            if spec.withholding_bps >= MAX_BPS
+                || spec.ewa_cap_bps == 0
+                || spec.ewa_cap_bps > MAX_BPS
+            {
+                return Err(PayrollError::InvalidBps);
+            }
+            let duration = (spec.end_time - spec.start_time) as i128;
+            let alloc = spec
+                .rate_per_second
+                .checked_mul(duration)
+                .ok_or(PayrollError::ArithmeticOverflow)?;
+            batch_allocation = batch_allocation
+                .checked_add(alloc)
+                .ok_or(PayrollError::ArithmeticOverflow)?;
+        }
+
+        let t_key = DataKey::Treasury(employer.clone(), token.clone());
+        let mut treasury = read_treasury(&env, &t_key);
+        let free = free_surplus(&treasury)?;
+        if batch_allocation > free {
+            return Err(PayrollError::InsufficientSurplus);
+        }
+
+        treasury.reserved = treasury
+            .reserved
+            .checked_add(batch_allocation)
+            .ok_or(PayrollError::ArithmeticOverflow)?;
+        env.storage().persistent().set(&t_key, &treasury);
+        extend_persistent(&env, &t_key);
+
+        let mut stream_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextStreamId)
+            .unwrap_or(1);
+        let mut created_ids: Vec<u64> = Vec::new(&env);
+
+        for spec in specs.iter() {
+            let duration = (spec.end_time - spec.start_time) as i128;
+            let total_allocation = spec
+                .rate_per_second
+                .checked_mul(duration)
+                .ok_or(PayrollError::ArithmeticOverflow)?;
+            let stream = Stream {
+                id: stream_id,
+                employer: employer.clone(),
+                employee: spec.employee.clone(),
+                token: token.clone(),
+                rate_per_second: spec.rate_per_second,
+                start_time: spec.start_time,
+                end_time: spec.end_time,
+                withholding_bps: spec.withholding_bps,
+                ewa_cap_bps: spec.ewa_cap_bps,
+                total_allocation,
+                net_withdrawn: 0,
+                tax_accounted: 0,
+                status: StreamStatus::Active,
+            };
+            let s_key = DataKey::Stream(stream_id);
+            env.storage().persistent().set(&s_key, &stream);
+            extend_persistent(&env, &s_key);
+
+            events::emit_stream_created(
+                &env,
+                stream_id,
+                &employer,
+                &spec.employee,
+                &token,
+                spec.rate_per_second,
+                spec.start_time,
+                spec.end_time,
+                spec.withholding_bps,
+                spec.ewa_cap_bps,
+                total_allocation,
+            );
+
+            created_ids.push_back(stream_id);
+            stream_id = stream_id
+                .checked_add(1)
+                .ok_or(PayrollError::ArithmeticOverflow)?;
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::NextStreamId, &stream_id);
+        extend_instance(&env);
+
+        Ok(created_ids)
+    }
+
+    pub fn reconcile_streams_batch(
+        env: Env,
+        stream_ids: Vec<u64>,
+    ) -> Result<i128, PayrollError> {
+        let len = stream_ids.len();
+        if len == 0 {
+            return Err(PayrollError::EmptyBatch);
+        }
+        if len > MAX_BATCH_SIZE {
+            return Err(PayrollError::BatchTooLarge);
+        }
+        let mut total_paid: i128 = 0;
+        for sid in stream_ids.iter() {
+            let paid = Self::reconcile_stream(env.clone(), sid)?;
+            total_paid = total_paid
+                .checked_add(paid)
+                .ok_or(PayrollError::ArithmeticOverflow)?;
+        }
+        Ok(total_paid)
+    }
+
     pub fn get_accrual(env: Env, stream_id: u64) -> Result<AccrualSnapshot, PayrollError> {
         let stream = Self::get_stream(env.clone(), stream_id)?;
         Ok(compute_accrual(&stream, env.ledger().timestamp()))
@@ -403,6 +547,10 @@ impl PayrollTreasuryContract {
             .checked_sub(fee)
             .ok_or(PayrollError::ArithmeticOverflow)?;
 
+        let t_key = DataKey::Treasury(stream.employer.clone(), stream.token.clone());
+        let mut treasury = read_treasury(&env, &t_key);
+        ensure_liquid(&env, &stream.employer, &stream.token, &mut treasury, draw)?;
+
         let token_client = token::Client::new(&env, &stream.token);
         let contract_addr = env.current_contract_address();
         if payout > 0 {
@@ -419,8 +567,6 @@ impl PayrollTreasuryContract {
         env.storage().persistent().set(&s_key, &stream);
         extend_persistent(&env, &s_key);
 
-        let t_key = DataKey::Treasury(stream.employer.clone(), stream.token.clone());
-        let mut treasury = read_treasury(&env, &t_key);
         treasury.deposited = treasury
             .deposited
             .checked_sub(draw)
@@ -470,7 +616,16 @@ impl PayrollTreasuryContract {
             0
         };
 
+        let t_key = DataKey::Treasury(stream.employer.clone(), stream.token.clone());
+        let mut treasury = read_treasury(&env, &t_key);
         if remaining_net > 0 {
+            ensure_liquid(
+                &env,
+                &stream.employer,
+                &stream.token,
+                &mut treasury,
+                remaining_net,
+            )?;
             let token_client = token::Client::new(&env, &stream.token);
             token_client.transfer(
                 &env.current_contract_address(),
@@ -483,8 +638,6 @@ impl PayrollTreasuryContract {
             .total_allocation
             .checked_sub(stream.net_withdrawn)
             .ok_or(PayrollError::ArithmeticOverflow)?;
-        let t_key = DataKey::Treasury(stream.employer.clone(), stream.token.clone());
-        let mut treasury = read_treasury(&env, &t_key);
         treasury.deposited = treasury
             .deposited
             .checked_sub(remaining_net)
@@ -543,7 +696,16 @@ impl PayrollTreasuryContract {
             0
         };
 
+        let t_key = DataKey::Treasury(stream.employer.clone(), stream.token.clone());
+        let mut treasury = read_treasury(&env, &t_key);
         if final_net > 0 {
+            ensure_liquid(
+                &env,
+                &stream.employer,
+                &stream.token,
+                &mut treasury,
+                final_net,
+            )?;
             let token_client = token::Client::new(&env, &stream.token);
             token_client.transfer(
                 &env.current_contract_address(),
@@ -561,8 +723,6 @@ impl PayrollTreasuryContract {
             .and_then(|v| v.checked_sub(snap.tax_accrued))
             .ok_or(PayrollError::ArithmeticOverflow)?;
 
-        let t_key = DataKey::Treasury(stream.employer.clone(), stream.token.clone());
-        let mut treasury = read_treasury(&env, &t_key);
         treasury.deposited = treasury
             .deposited
             .checked_sub(final_net)
@@ -623,6 +783,190 @@ impl PayrollTreasuryContract {
             .get(&DataKey::NextStreamId)
             .unwrap_or(1);
         next_id.saturating_sub(1)
+    }
+
+    pub fn set_yield_vault(
+        env: Env,
+        token: Address,
+        vault: Option<Address>,
+    ) -> Result<(), PayrollError> {
+        let config = read_config(&env)?;
+        config.admin.require_auth();
+
+        if read_total_yield_principal(&env, &token) > 0 {
+            return Err(PayrollError::YieldVaultInUse);
+        }
+
+        let key = DataKey::YieldVault(token.clone());
+        match &vault {
+            Some(v) => {
+                env.storage().persistent().set(&key, v);
+                extend_persistent(&env, &key);
+            }
+            None => {
+                env.storage().persistent().remove(&key);
+            }
+        }
+        extend_instance(&env);
+        events::emit_yield_vault_updated(&env, &token, &vault);
+        Ok(())
+    }
+
+    pub fn get_yield_vault(env: Env, token: Address) -> Option<Address> {
+        read_yield_vault(&env, &token)
+    }
+
+    pub fn deploy_to_yield(
+        env: Env,
+        employer: Address,
+        token: Address,
+        amount: i128,
+    ) -> Result<EmployerTreasury, PayrollError> {
+        let config = read_config(&env)?;
+        ensure_not_paused(&config)?;
+        ensure_token_allowed(&env, &token)?;
+        ensure_employer_active(&env, &config, &employer)?;
+        employer.require_auth();
+
+        if amount <= 0 {
+            return Err(PayrollError::InvalidAmount);
+        }
+        let vault = read_yield_vault(&env, &token).ok_or(PayrollError::YieldVaultNotConfigured)?;
+
+        let t_key = DataKey::Treasury(employer.clone(), token.clone());
+        let mut treasury = read_treasury(&env, &t_key);
+        let liquid = treasury
+            .deposited
+            .checked_sub(treasury.yield_principal)
+            .ok_or(PayrollError::ArithmeticOverflow)?;
+        if amount > liquid {
+            return Err(PayrollError::InsufficientLiquidBalance);
+        }
+
+        vault_deposit(&env, &vault, &token, amount);
+
+        treasury.yield_principal = treasury
+            .yield_principal
+            .checked_add(amount)
+            .ok_or(PayrollError::ArithmeticOverflow)?;
+        env.storage().persistent().set(&t_key, &treasury);
+        extend_persistent(&env, &t_key);
+
+        let total_principal = read_total_yield_principal(&env, &token)
+            .checked_add(amount)
+            .ok_or(PayrollError::ArithmeticOverflow)?;
+        write_total_yield_principal(&env, &token, total_principal);
+        extend_instance(&env);
+
+        events::emit_yield_deposited(&env, &employer, &token, amount, treasury.yield_principal);
+        Ok(treasury)
+    }
+
+    pub fn recall_from_yield(
+        env: Env,
+        employer: Address,
+        token: Address,
+        amount: i128,
+    ) -> Result<EmployerTreasury, PayrollError> {
+        read_config(&env)?;
+        employer.require_auth();
+
+        if amount <= 0 {
+            return Err(PayrollError::InvalidAmount);
+        }
+        let vault = read_yield_vault(&env, &token).ok_or(PayrollError::YieldVaultNotConfigured)?;
+
+        let t_key = DataKey::Treasury(employer.clone(), token.clone());
+        let mut treasury = read_treasury(&env, &t_key);
+        if amount > treasury.yield_principal {
+            return Err(PayrollError::InsufficientYieldPrincipal);
+        }
+
+        vault_withdraw(&env, &vault, &token, amount);
+
+        treasury.yield_principal = treasury
+            .yield_principal
+            .checked_sub(amount)
+            .ok_or(PayrollError::ArithmeticOverflow)?;
+        env.storage().persistent().set(&t_key, &treasury);
+        extend_persistent(&env, &t_key);
+
+        let total_principal = read_total_yield_principal(&env, &token)
+            .checked_sub(amount)
+            .ok_or(PayrollError::ArithmeticOverflow)?;
+        write_total_yield_principal(&env, &token, total_principal);
+        extend_instance(&env);
+
+        events::emit_yield_recalled(&env, &employer, &token, amount, treasury.yield_principal);
+        Ok(treasury)
+    }
+
+    pub fn harvest_yield(
+        env: Env,
+        employer: Address,
+        token: Address,
+        recipient: Address,
+    ) -> Result<i128, PayrollError> {
+        read_config(&env)?;
+        employer.require_auth();
+
+        let vault = read_yield_vault(&env, &token).ok_or(PayrollError::YieldVaultNotConfigured)?;
+        let t_key = DataKey::Treasury(employer.clone(), token.clone());
+        let treasury = read_treasury(&env, &t_key);
+        let total_principal = read_total_yield_principal(&env, &token);
+
+        if total_principal <= 0 || treasury.yield_principal <= 0 {
+            return Ok(0);
+        }
+
+        let vault_bal = vault_balance(&env, &vault, &token);
+        if vault_bal <= total_principal {
+            return Ok(0);
+        }
+
+        let total_yield = vault_bal
+            .checked_sub(total_principal)
+            .ok_or(PayrollError::ArithmeticOverflow)?;
+        let employer_yield = total_yield
+            .checked_mul(treasury.yield_principal)
+            .ok_or(PayrollError::ArithmeticOverflow)?
+            / total_principal;
+
+        if employer_yield > 0 {
+            vault_withdraw(&env, &vault, &token, employer_yield);
+            let token_client = token::Client::new(&env, &token);
+            token_client.transfer(&env.current_contract_address(), &recipient, &employer_yield);
+            events::emit_yield_harvested(&env, &employer, &token, &recipient, employer_yield);
+        }
+        extend_instance(&env);
+        Ok(employer_yield)
+    }
+
+    pub fn get_yield_summary(env: Env, employer: Address, token: Address) -> YieldSummary {
+        let vault = read_yield_vault(&env, &token);
+        let treasury = read_treasury(&env, &DataKey::Treasury(employer, token.clone()));
+        let total_principal = read_total_yield_principal(&env, &token);
+
+        let estimated_yield = match &vault {
+            Some(v) if total_principal > 0 && treasury.yield_principal > 0 => {
+                let vault_bal = vault_balance(&env, v, &token);
+                if vault_bal > total_principal {
+                    (vault_bal - total_principal)
+                        .saturating_mul(treasury.yield_principal)
+                        / total_principal
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+
+        YieldSummary {
+            vault,
+            principal: treasury.yield_principal,
+            estimated_yield,
+            total_vault_principal: total_principal,
+        }
     }
 }
 
@@ -686,7 +1030,95 @@ fn read_treasury(env: &Env, key: &DataKey) -> EmployerTreasury {
             deposited: 0,
             reserved: 0,
             tax_withheld: 0,
+            yield_principal: 0,
         })
+}
+
+fn read_yield_vault(env: &Env, token: &Address) -> Option<Address> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::YieldVault(token.clone()))
+}
+
+fn read_total_yield_principal(env: &Env, token: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::TotalYieldPrincipal(token.clone()))
+        .unwrap_or(0)
+}
+
+fn write_total_yield_principal(env: &Env, token: &Address, value: i128) {
+    let key = DataKey::TotalYieldPrincipal(token.clone());
+    env.storage().persistent().set(&key, &value);
+    extend_persistent(env, &key);
+}
+
+fn vault_deposit(env: &Env, vault: &Address, token: &Address, amount: i128) {
+    let contract_addr = env.current_contract_address();
+    let expiration_ledger = env.ledger().sequence().saturating_add(100);
+    let token_client = token::Client::new(env, token);
+    token_client.approve(&contract_addr, vault, &amount, &expiration_ledger);
+    env.invoke_contract::<i128>(
+        vault,
+        &Symbol::new(env, "deposit"),
+        (contract_addr, token.clone(), amount).into_val(env),
+    );
+}
+
+fn vault_withdraw(env: &Env, vault: &Address, token: &Address, amount: i128) {
+    let contract_addr = env.current_contract_address();
+    env.invoke_contract::<i128>(
+        vault,
+        &Symbol::new(env, "withdraw"),
+        (contract_addr, token.clone(), amount).into_val(env),
+    );
+}
+
+fn vault_balance(env: &Env, vault: &Address, token: &Address) -> i128 {
+    let contract_addr = env.current_contract_address();
+    env.invoke_contract::<i128>(
+        vault,
+        &Symbol::new(env, "balance"),
+        (contract_addr, token.clone()).into_val(env),
+    )
+}
+
+fn ensure_liquid(
+    env: &Env,
+    employer: &Address,
+    token: &Address,
+    treasury: &mut EmployerTreasury,
+    needed: i128,
+) -> Result<(), PayrollError> {
+    let liquid = treasury
+        .deposited
+        .checked_sub(treasury.yield_principal)
+        .ok_or(PayrollError::ArithmeticOverflow)?;
+    if needed <= liquid {
+        return Ok(());
+    }
+
+    let shortfall = needed
+        .checked_sub(liquid)
+        .ok_or(PayrollError::ArithmeticOverflow)?;
+    if shortfall > treasury.yield_principal {
+        return Err(PayrollError::InsufficientYieldPrincipal);
+    }
+
+    let vault = read_yield_vault(env, token).ok_or(PayrollError::YieldVaultNotConfigured)?;
+    vault_withdraw(env, &vault, token, shortfall);
+
+    treasury.yield_principal = treasury
+        .yield_principal
+        .checked_sub(shortfall)
+        .ok_or(PayrollError::ArithmeticOverflow)?;
+    let total_principal = read_total_yield_principal(env, token)
+        .checked_sub(shortfall)
+        .ok_or(PayrollError::ArithmeticOverflow)?;
+    write_total_yield_principal(env, token, total_principal);
+
+    events::emit_yield_recalled(env, employer, token, shortfall, treasury.yield_principal);
+    Ok(())
 }
 
 fn extend_instance(env: &Env) {

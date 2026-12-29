@@ -21,6 +21,61 @@ impl MockEmployerRegistry {
     }
 }
 
+#[contract]
+pub struct MockYieldVault;
+
+#[contractimpl]
+impl MockYieldVault {
+    pub fn deposit(env: Env, from: Address, token: Address, amount: i128) -> i128 {
+        let vault_addr = env.current_contract_address();
+        let token_client = token::Client::new(&env, &token);
+        token_client.transfer_from(&vault_addr, &from, &vault_addr, &amount);
+        let cur: i128 = env
+            .storage()
+            .persistent()
+            .get(&(from.clone(), token.clone()))
+            .unwrap_or(0);
+        let next = cur + amount;
+        env.storage().persistent().set(&(from, token), &next);
+        next
+    }
+
+    pub fn withdraw(env: Env, to: Address, token: Address, amount: i128) -> i128 {
+        let vault_addr = env.current_contract_address();
+        let cur: i128 = env
+            .storage()
+            .persistent()
+            .get(&(to.clone(), token.clone()))
+            .unwrap_or(0);
+        assert!(cur >= amount, "insufficient vault balance");
+        let next = cur - amount;
+        env.storage()
+            .persistent()
+            .set(&(to.clone(), token.clone()), &next);
+        let token_client = token::Client::new(&env, &token);
+        token_client.transfer(&vault_addr, &to, &amount);
+        amount
+    }
+
+    pub fn balance(env: Env, owner: Address, token: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&(owner, token))
+            .unwrap_or(0)
+    }
+
+    pub fn accrue_yield(env: Env, owner: Address, token: Address, yield_amount: i128) {
+        let cur: i128 = env
+            .storage()
+            .persistent()
+            .get(&(owner.clone(), token.clone()))
+            .unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&(owner, token), &(cur + yield_amount));
+    }
+}
+
 fn create_token<'a>(
     env: &Env,
     admin: &Address,
@@ -485,4 +540,276 @@ fn test_two_step_admin_and_randomized_solvency_invariant() {
         );
         assert_eq!(h.token.balance(&contract_addr), t.deposited);
     }
+}
+
+#[test]
+fn test_yield_vault_deploy_auto_recall_and_harvest() {
+    let h = setup(0);
+    let vault_id = h.env.register(MockYieldVault, ());
+    let vault_client = MockYieldVaultClient::new(&h.env, &vault_id);
+
+    h.client.set_yield_vault(&h.token_addr, &Some(vault_id.clone()));
+    assert_eq!(h.client.get_yield_vault(&h.token_addr), Some(vault_id.clone()));
+
+    h.client
+        .fund_treasury(&h.employer, &h.token_addr, &1_000_000);
+    let start = 1_700_000_000u64;
+    let end = start + 1_000;
+    let sid = h.client.create_stream(
+        &h.employer,
+        &h.employee,
+        &h.token_addr,
+        &1_000,
+        &start,
+        &end,
+        &2_000, // 20% tax
+        &8_000, // 80% EWA cap
+    );
+
+    // Deploy 100% of reserved payroll into yield vault
+    let after_dep = h
+        .client
+        .deploy_to_yield(&h.employer, &h.token_addr, &1_000_000);
+    assert_eq!(after_dep.yield_principal, 1_000_000);
+    assert_eq!(h.token.balance(&h.client.address), 0);
+    assert_eq!(h.token.balance(&vault_id), 1_000_000);
+
+    // Cannot swap/remove yield vault while principal is deployed
+    assert!(h.client.try_set_yield_vault(&h.token_addr, &None).is_err());
+
+    // Simulate 5% yield accrual in the vault
+    let asset_admin = token::StellarAssetClient::new(&h.env, &h.token_addr);
+    asset_admin.mint(&vault_id, &50_000);
+    vault_client.accrue_yield(&h.client.address, &h.token_addr, &50_000);
+
+    let summary = h.client.get_yield_summary(&h.employer, &h.token_addr);
+    assert_eq!(summary.principal, 1_000_000);
+    assert_eq!(summary.estimated_yield, 50_000);
+
+    // Advance 500s and withdraw 300_000 -> auto-recalls 300_000 from vault just-in-time
+    h.env.ledger().with_mut(|l| l.timestamp = start + 500);
+    let paid = h.client.withdraw_earned(&sid, &300_000);
+    assert_eq!(paid, 300_000);
+    assert_eq!(h.token.balance(&h.employee), 300_000);
+
+    let mid_t = h.client.get_treasury(&h.employer, &h.token_addr);
+    assert_eq!(mid_t.yield_principal, 700_000);
+    assert_eq!(mid_t.deposited, 700_000);
+
+    // Harvest 50_000 accrued yield without touching principal
+    let yield_recipient = Address::generate(&h.env);
+    let harvested = h
+        .client
+        .harvest_yield(&h.employer, &h.token_addr, &yield_recipient);
+    assert_eq!(harvested, 50_000);
+    assert_eq!(h.token.balance(&yield_recipient), 50_000);
+
+    // Advance past end_time and reconcile -> auto-recalls remaining 500_000 net payout
+    h.env.ledger().with_mut(|l| l.timestamp = end + 10);
+    let final_paid = h.client.reconcile_stream(&sid);
+    assert_eq!(final_paid, 500_000);
+    assert_eq!(h.token.balance(&h.employee), 800_000);
+
+    // Remaining 200_000 is tax_withheld still in yield; recall and remit
+    let post_rec = h.client.get_treasury(&h.employer, &h.token_addr);
+    assert_eq!(post_rec.yield_principal, 200_000);
+    assert_eq!(post_rec.tax_withheld, 200_000);
+
+    let tax_auth = Address::generate(&h.env);
+    h.client
+        .remit_tax(&h.employer, &h.token_addr, &tax_auth, &200_000);
+    assert_eq!(h.token.balance(&tax_auth), 200_000);
+
+    let final_t = h.client.get_treasury(&h.employer, &h.token_addr);
+    assert_eq!(final_t.deposited, 0);
+    assert_eq!(final_t.yield_principal, 0);
+    assert_eq!(h.token.balance(&vault_id), 0);
+}
+
+#[test]
+fn test_randomized_yield_solvency_invariant() {
+    let h = setup(25);
+    let vault_id = h.env.register(MockYieldVault, ());
+    let vault_client = MockYieldVaultClient::new(&h.env, &vault_id);
+    let asset_admin = token::StellarAssetClient::new(&h.env, &h.token_addr);
+    h.client.set_yield_vault(&h.token_addr, &Some(vault_id.clone()));
+
+    let contract_addr = h.client.address.clone();
+    let yield_recipient = Address::generate(&h.env);
+    let tax_recipient = Address::generate(&h.env);
+    let mut now = 1_700_000_000u64;
+    let mut seed: u64 = 0xBEEF_9988_7766_5544;
+    let mut stream_ids = [0u64; 12];
+    let mut stream_count = 0usize;
+
+    let next_rand = |s: &mut u64| -> u64 {
+        *s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *s >> 32
+    };
+
+    h.client
+        .fund_treasury(&h.employer, &h.token_addr, &10_000_000);
+
+    for _step in 0..70 {
+        now += (next_rand(&mut seed) % 120) + 1;
+        h.env.ledger().with_mut(|l| l.timestamp = now);
+
+        let op = next_rand(&mut seed) % 8;
+        match op {
+            0 => {
+                let t = h.client.get_treasury(&h.employer, &h.token_addr);
+                let liquid = t.deposited - t.yield_principal;
+                if liquid > 20_000 {
+                    let amt = ((next_rand(&mut seed) % (liquid as u64 / 2)) + 1_000) as i128;
+                    let _ = h.client.try_deploy_to_yield(&h.employer, &h.token_addr, &amt);
+                }
+            }
+            1 => {
+                let t = h.client.get_treasury(&h.employer, &h.token_addr);
+                if t.yield_principal > 10_000 {
+                    let amt = ((next_rand(&mut seed) % (t.yield_principal as u64 / 2)) + 1_000) as i128;
+                    let _ = h.client.try_recall_from_yield(&h.employer, &h.token_addr, &amt);
+                }
+            }
+            2 => {
+                let t = h.client.get_treasury(&h.employer, &h.token_addr);
+                if t.yield_principal > 0 {
+                    let y = ((next_rand(&mut seed) % 5_000) + 100) as i128;
+                    asset_admin.mint(&vault_id, &y);
+                    vault_client.accrue_yield(&contract_addr, &h.token_addr, &y);
+                    let _ = h.client.try_harvest_yield(&h.employer, &h.token_addr, &yield_recipient);
+                }
+            }
+            3 if stream_count < stream_ids.len() => {
+                let rate = ((next_rand(&mut seed) % 400) + 100) as i128;
+                let dur = (next_rand(&mut seed) % 400) + 200;
+                if let Ok(Ok(sid)) = h.client.try_create_stream(
+                    &h.employer,
+                    &h.employee,
+                    &h.token_addr,
+                    &rate,
+                    &now,
+                    &(now + dur),
+                    &1_500,
+                    &8_000,
+                ) {
+                    stream_ids[stream_count] = sid;
+                    stream_count += 1;
+                }
+            }
+            4 if stream_count > 0 => {
+                let idx = (next_rand(&mut seed) as usize) % stream_count;
+                let _ = h.client.try_withdraw_earned(&stream_ids[idx], &0);
+            }
+            5 if stream_count > 0 => {
+                let idx = (next_rand(&mut seed) as usize) % stream_count;
+                let _ = h.client.try_reconcile_stream(&stream_ids[idx]);
+            }
+            6 if stream_count > 0 => {
+                let idx = (next_rand(&mut seed) as usize) % stream_count;
+                let _ = h.client.try_cancel_stream(&stream_ids[idx]);
+            }
+            _ => {
+                let t = h.client.get_treasury(&h.employer, &h.token_addr);
+                if t.tax_withheld > 0 {
+                    let _ = h.client.try_remit_tax(
+                        &h.employer,
+                        &h.token_addr,
+                        &tax_recipient,
+                        &t.tax_withheld,
+                    );
+                }
+            }
+        }
+
+        let t = h.client.get_treasury(&h.employer, &h.token_addr);
+        assert!(t.deposited >= 0);
+        assert!(t.reserved >= 0);
+        assert!(t.tax_withheld >= 0);
+        assert!(t.yield_principal >= 0);
+        assert!(t.deposited >= t.yield_principal);
+        assert!(t.deposited >= t.reserved + t.tax_withheld);
+        assert_eq!(
+            h.token.balance(&contract_addr) + t.yield_principal,
+            t.deposited
+        );
+    }
+}
+
+#[test]
+fn test_batch_create_and_reconcile_streams() {
+    let h = setup(0);
+    h.client
+        .fund_treasury(&h.employer, &h.token_addr, &1_000_000);
+
+    // Empty batch rejected
+    let empty_specs: soroban_sdk::Vec<StreamSpec> = soroban_sdk::Vec::new(&h.env);
+    assert!(h
+        .client
+        .try_create_streams_batch(&h.employer, &h.token_addr, &empty_specs)
+        .is_err());
+
+    let empty_ids: soroban_sdk::Vec<u64> = soroban_sdk::Vec::new(&h.env);
+    assert!(h.client.try_reconcile_streams_batch(&empty_ids).is_err());
+
+    let start = 1_700_000_000u64;
+    let end = start + 1_000;
+
+    // Over-surplus batch rejected with zero partial state mutation
+    let mut too_big: soroban_sdk::Vec<StreamSpec> = soroban_sdk::Vec::new(&h.env);
+    for _ in 0..3 {
+        too_big.push_back(StreamSpec {
+            employee: Address::generate(&h.env),
+            rate_per_second: 500,
+            start_time: start,
+            end_time: end,
+            withholding_bps: 1_000,
+            ewa_cap_bps: 8_000,
+        });
+    }
+    assert!(h
+        .client
+        .try_create_streams_batch(&h.employer, &h.token_addr, &too_big)
+        .is_err());
+    assert_eq!(h.client.stream_count(), 0);
+
+    // Valid batch of 5 streams (100/sec * 1000s = 100_000 each = 500_000 total)
+    let mut specs: soroban_sdk::Vec<StreamSpec> = soroban_sdk::Vec::new(&h.env);
+    let mut employees: [Option<Address>; 5] = [None, None, None, None, None];
+    for slot in employees.iter_mut() {
+        let emp = Address::generate(&h.env);
+        specs.push_back(StreamSpec {
+            employee: emp.clone(),
+            rate_per_second: 100,
+            start_time: start,
+            end_time: end,
+            withholding_bps: 2_000, // 20% tax
+            ewa_cap_bps: 8_000,
+        });
+        *slot = Some(emp);
+    }
+
+    let ids = h
+        .client
+        .create_streams_batch(&h.employer, &h.token_addr, &specs);
+    assert_eq!(ids.len(), 5);
+    assert_eq!(h.client.stream_count(), 5);
+    assert_eq!(
+        h.client.get_treasury(&h.employer, &h.token_addr).reserved,
+        500_000
+    );
+
+    // Advance past end_time and batch reconcile all 5 streams
+    h.env.ledger().with_mut(|l| l.timestamp = end + 10);
+    let total_paid = h.client.reconcile_streams_batch(&ids);
+    assert_eq!(total_paid, 400_000); // 80% net of 500_000
+
+    for emp in employees.iter().flatten() {
+        assert_eq!(h.token.balance(emp), 80_000);
+    }
+    let post = h.client.get_treasury(&h.employer, &h.token_addr);
+    assert_eq!(post.reserved, 0);
+    assert_eq!(post.tax_withheld, 100_000);
 }

@@ -110,6 +110,44 @@ pub struct ContractUpgraded {
     pub wasm_hash: BytesN<32>,
 }
 
+#[contractevent(topics = ["pay", "yvault"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldVaultUpdated {
+    #[topic]
+    pub token: Address,
+    pub vault: Option<Address>,
+}
+
+#[contractevent(topics = ["pay", "ydep"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldDeposited {
+    #[topic]
+    pub employer: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub yield_principal: i128,
+}
+
+#[contractevent(topics = ["pay", "yrec"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldRecalled {
+    #[topic]
+    pub employer: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub yield_principal: i128,
+}
+
+#[contractevent(topics = ["pay", "yharv"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldHarvested {
+    #[topic]
+    pub employer: Address,
+    pub token: Address,
+    pub recipient: Address,
+    pub amount: i128,
+}
+
 pub fn emit_treasury_funded(
     env: &Env,
     employer: &Address,
@@ -272,6 +310,62 @@ pub fn emit_token_allowlist_updated(env: &Env, token: &Address, allowed: bool) {
 pub fn emit_contract_upgraded(env: &Env, wasm_hash: &BytesN<32>) {
     ContractUpgraded {
         wasm_hash: wasm_hash.clone(),
+    }
+    .publish(env);
+}
+
+pub fn emit_yield_vault_updated(env: &Env, token: &Address, vault: &Option<Address>) {
+    YieldVaultUpdated {
+        token: token.clone(),
+        vault: vault.clone(),
+    }
+    .publish(env);
+}
+
+pub fn emit_yield_deposited(
+    env: &Env,
+    employer: &Address,
+    token: &Address,
+    amount: i128,
+    yield_principal: i128,
+) {
+    YieldDeposited {
+        employer: employer.clone(),
+        token: token.clone(),
+        amount,
+        yield_principal,
+    }
+    .publish(env);
+}
+
+pub fn emit_yield_recalled(
+    env: &Env,
+    employer: &Address,
+    token: &Address,
+    amount: i128,
+    yield_principal: i128,
+) {
+    YieldRecalled {
+        employer: employer.clone(),
+        token: token.clone(),
+        amount,
+        yield_principal,
+    }
+    .publish(env);
+}
+
+pub fn emit_yield_harvested(
+    env: &Env,
+    employer: &Address,
+    token: &Address,
+    recipient: &Address,
+    amount: i128,
+) {
+    YieldHarvested {
+        employer: employer.clone(),
+        token: token.clone(),
+        recipient: recipient.clone(),
+        amount,
     }
     .publish(env);
 }
