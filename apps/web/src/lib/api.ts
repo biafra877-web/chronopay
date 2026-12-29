@@ -7,6 +7,9 @@ export interface Employer {
   deposited: string;
   reserved: string;
   tax_withheld: string;
+  yield_principal?: string;
+  yield_earned?: string;
+  yield_updated_at?: number;
   kyb_status?: string;
   kyb_hash?: string;
   active: number;
@@ -166,6 +169,24 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  deployYield: (id: number, amountStroops: string) =>
+    requestJson<{ employer: Employer }>(`/api/employers/${id}/yield/deploy`, {
+      method: "POST",
+      body: JSON.stringify({ amountStroops }),
+    }),
+  recallYield: (id: number, amountStroops: string) =>
+    requestJson<{ employer: Employer }>(`/api/employers/${id}/yield/recall`, {
+      method: "POST",
+      body: JSON.stringify({ amountStroops }),
+    }),
+  harvestYield: (id: number, recipient?: string) =>
+    requestJson<{ employer: Employer; harvested: string }>(
+      `/api/employers/${id}/yield/harvest`,
+      {
+        method: "POST",
+        body: JSON.stringify(recipient ? { recipient } : {}),
+      },
+    ),
   getStreams: () => requestJson<{ streams: PayrollStream[] }>("/api/streams"),
   createStream: (payload: {
     employerId: number;
@@ -194,6 +215,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ forceEnd }),
     }),
+  batchReconcileStreams: (streamIds: number[], forceEnd = false) =>
+    requestJson<{ reconciledIds: number[]; totalFinalNetPaidStroops: string }>(
+      "/api/streams/batch-reconcile",
+      {
+        method: "POST",
+        body: JSON.stringify({ streamIds, forceEnd }),
+      },
+    ),
   cancelStream: (streamId: number) =>
     requestJson<{ stream: PayrollStream }>(`/api/streams/${streamId}/cancel`, {
       method: "POST",
@@ -324,6 +353,48 @@ export const api = {
       "/api/tx/prepare-cancel",
       { method: "POST", body: JSON.stringify(payload) },
     ),
+  prepareSetYieldVault: (payload: { admin: string; token?: string; vault: string | null }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-set-yield-vault",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  prepareDeployYield: (payload: { employer: string; token?: string; amountStroops: string }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-deploy-yield",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  prepareRecallYield: (payload: { employer: string; token?: string; amountStroops: string }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-recall-yield",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  prepareHarvestYield: (payload: { employer: string; token?: string; recipient: string }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-harvest-yield",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  prepareCreateStreamsBatch: (payload: {
+    employer: string;
+    token?: string;
+    streams: Array<{
+      employee: string;
+      employeeName?: string;
+      employeeCountry?: string;
+      monthlyUsdc: number;
+      periodDays: number;
+      withholdingBps: number;
+      ewaCapBps: number;
+    }>;
+  }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-create-streams-batch",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  prepareReconcileStreamsBatch: (payload: { caller: string; streamIds: number[] }) =>
+    requestJson<{ xdr: string; networkPassphrase: string }>(
+      "/api/tx/prepare-reconcile-streams-batch",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
   submitTx: (signedXdr: string) =>
     requestJson<{ hash: string; status: string; ledger?: number }>("/api/tx/submit", {
       method: "POST",
@@ -350,5 +421,51 @@ export const api = {
     requestJson<{ type: string; url: string; id: string }>(
       "/api/anchors/sep24/withdraw",
       { method: "POST", body: JSON.stringify(payload) },
+    ),
+  getAnchorSep24Info: (domain: string) =>
+    requestJson<{
+      withdraw?: Record<
+        string,
+        { enabled: boolean; min_amount?: number; max_amount?: number }
+      >;
+    }>(`/api/anchors/sep24/info?domain=${encodeURIComponent(domain)}`),
+  requestAnchorSep10Challenge: (payload: {
+    anchorDomain: string;
+    account: string;
+  }) =>
+    requestJson<{
+      transaction: string;
+      networkPassphrase: string;
+      webAuthEndpoint: string;
+    }>("/api/anchors/sep10/challenge", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  exchangeAnchorSep10Token: (payload: {
+    anchorDomain: string;
+    signedTransaction: string;
+  }) =>
+    requestJson<{ token: string }>("/api/anchors/sep10/token", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getAnchorSep24Transaction: (params: {
+    domain: string;
+    id: string;
+    jwtToken: string;
+  }) =>
+    requestJson<{
+      transaction: {
+        id: string;
+        status: string;
+        amount_in?: string;
+        amount_out?: string;
+        amount_fee?: string;
+        withdraw_anchor_account?: string;
+        withdraw_memo?: string;
+      };
+    }>(
+      `/api/anchors/sep24/transaction?domain=${encodeURIComponent(params.domain)}&id=${encodeURIComponent(params.id)}`,
+      { headers: { "x-anchor-token": params.jwtToken } },
     ),
 };

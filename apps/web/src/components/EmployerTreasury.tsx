@@ -50,6 +50,7 @@ export function EmployerTreasury({
   const [surplusAmount, setSurplusAmount] = useState("100");
   const [taxAmount, setTaxAmount] = useState("50");
   const [taxRecipient, setTaxRecipient] = useState("");
+  const [yieldAmount, setYieldAmount] = useState("1000");
 
   const [empName, setEmpName] = useState("");
   const [country, setCountry] = useState("BR");
@@ -290,6 +291,104 @@ export function EmployerTreasury({
     }
   };
 
+  const handleDeployYield = async () => {
+    if (!employer && mode === "sandbox") return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      const stroops = toStroops(yieldAmount);
+      if (mode === "soroban-rpc") {
+        const addr = requireFreighterAddress();
+        const res = await signAndSubmit(() =>
+          api.prepareDeployYield({ employer: addr, amountStroops: stroops }),
+        );
+        setMsg({
+          text: `Deployed ${yieldAmount} ${tokenSymbol} to yield vault (${res.status}): ${res.hash.slice(0, 16)}...`,
+          type: "success",
+        });
+      } else if (employer) {
+        await api.deployYield(employer.id, stroops);
+        setMsg({
+          text: `Deployed ${yieldAmount} ${tokenSymbol} into yield-bearing vault.`,
+          type: "success",
+        });
+      }
+      await onChanged();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : "Failed to deploy to yield vault",
+        type: "error",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRecallYield = async () => {
+    if (!employer && mode === "sandbox") return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      const stroops = toStroops(yieldAmount);
+      if (mode === "soroban-rpc") {
+        const addr = requireFreighterAddress();
+        const res = await signAndSubmit(() =>
+          api.prepareRecallYield({ employer: addr, amountStroops: stroops }),
+        );
+        setMsg({
+          text: `Recalled ${yieldAmount} ${tokenSymbol} from yield vault (${res.status}): ${res.hash.slice(0, 16)}...`,
+          type: "success",
+        });
+      } else if (employer) {
+        await api.recallYield(employer.id, stroops);
+        setMsg({
+          text: `Recalled ${yieldAmount} ${tokenSymbol} back to liquid treasury.`,
+          type: "success",
+        });
+      }
+      await onChanged();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : "Failed to recall from yield vault",
+        type: "error",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleHarvestYield = async () => {
+    if (!employer && mode === "sandbox") return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      if (mode === "soroban-rpc") {
+        const addr = requireFreighterAddress();
+        const res = await signAndSubmit(() =>
+          api.prepareHarvestYield({ employer: addr, recipient: addr }),
+        );
+        setMsg({
+          text: `Harvested treasury yield (${res.status}): ${res.hash.slice(0, 16)}...`,
+          type: "success",
+        });
+      } else if (employer) {
+        const res = await api.harvestYield(employer.id);
+        setMsg({
+          text: `Harvested ${formatTokenAmount(res.harvested, tokenSymbol, 4)} yield to employer treasury.`,
+          type: "success",
+        });
+      }
+      await onChanged();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : "Failed to harvest yield",
+        type: "error",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleCreateStream = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -362,6 +461,38 @@ export function EmployerTreasury({
     } catch (err) {
       setMsg({
         text: err instanceof Error ? err.message : "Failed to reconcile stream",
+        type: "error",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBatchReconcile = async (streamIds: number[]) => {
+    if (streamIds.length === 0) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      if (mode === "soroban-rpc") {
+        const caller = requireFreighterAddress();
+        const res = await signAndSubmit(() =>
+          api.prepareReconcileStreamsBatch({ caller, streamIds }),
+        );
+        setMsg({
+          text: `Batch reconciled ${streamIds.length} streams on-chain (${res.status}): ${res.hash.slice(0, 16)}...`,
+          type: "success",
+        });
+      } else {
+        const res = await api.batchReconcileStreams(streamIds, true);
+        setMsg({
+          text: `Batch reconciled ${res.reconciledIds.length} streams.`,
+          type: "success",
+        });
+      }
+      await onChanged();
+    } catch (err) {
+      setMsg({
+        text: err instanceof Error ? err.message : "Batch reconcile failed",
         type: "error",
       });
     } finally {
@@ -673,6 +804,82 @@ export function EmployerTreasury({
         </div>
       </div>
 
+      {employer && (
+        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h3 className="text-sm font-semibold text-white">
+                Yield-Bearing Treasury (Blend / Vault Adapter)
+              </h3>
+              <p className="text-xs text-slate-400">
+                Deploy idle reserved {tokenSymbol} to earn yield; payouts auto-recall liquidity just-in-time.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-6 text-xs">
+              <div>
+                <div className="text-slate-400">Liquid Balance</div>
+                <div className="font-mono font-semibold text-white">
+                  {formatTokenAmount(
+                    (
+                      BigInt(employer.deposited) -
+                      BigInt(employer.yield_principal ?? "0")
+                    ).toString(),
+                    tokenSymbol,
+                    2,
+                  )}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400">Deployed in Yield</div>
+                <div className="font-mono font-semibold text-cyan-300">
+                  {formatTokenAmount(employer.yield_principal ?? "0", tokenSymbol, 2)}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400">Harvested Yield</div>
+                <div className="font-mono font-semibold text-emerald-300">
+                  {formatTokenAmount(employer.yield_earned ?? "0", tokenSymbol, 4)}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <input
+              type="number"
+              min="1"
+              value={yieldAmount}
+              onChange={(e) => setYieldAmount(e.target.value)}
+              className="w-40 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            />
+            <button
+              type="button"
+              onClick={handleDeployYield}
+              disabled={busy}
+              className="rounded-lg bg-cyan-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+            >
+              Deploy to Yield
+            </button>
+            <button
+              type="button"
+              onClick={handleRecallYield}
+              disabled={busy || BigInt(employer.yield_principal ?? "0") <= 0n}
+              className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+            >
+              Recall from Yield
+            </button>
+            <button
+              type="button"
+              onClick={handleHarvestYield}
+              disabled={busy || BigInt(employer.yield_principal ?? "0") <= 0n}
+              className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
+            >
+              Harvest Yield
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="grid gap-8 lg:grid-cols-3">
         <form
           onSubmit={handleCreateStream}
@@ -767,17 +974,39 @@ export function EmployerTreasury({
         </form>
 
         <div className="space-y-3 lg:col-span-2">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-base font-semibold text-white">Payroll Streams</h2>
-            {employer && (
-              <button
-                type="button"
-                onClick={() => setShowAllStreams((v) => !v)}
-                className="rounded border border-slate-700 px-2.5 py-1 text-xs text-cyan-300 hover:bg-slate-800"
-              >
-                {showAllStreams ? "Selected Employer Only" : "Show All Employers"}
-              </button>
-            )}
+            <div className="flex items-center gap-2">
+              {(() => {
+                const batchIds = displayedStreams
+                  .filter(
+                    (s) =>
+                      s.status === "Active" &&
+                      (mode === "sandbox" || nowSec >= s.end_time),
+                  )
+                  .map((s) => s.id);
+                if (batchIds.length < 2) return null;
+                return (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleBatchReconcile(batchIds)}
+                    className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
+                  >
+                    Batch Reconcile ({batchIds.length})
+                  </button>
+                );
+              })()}
+              {employer && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllStreams((v) => !v)}
+                  className="rounded border border-slate-700 px-2.5 py-1 text-xs text-cyan-300 hover:bg-slate-800"
+                >
+                  {showAllStreams ? "Selected Employer Only" : "Show All Employers"}
+                </button>
+              )}
+            </div>
           </div>
           {displayedStreams.length === 0 ? (
             <div className="rounded-xl border border-dashed border-slate-800 p-6 text-center text-xs text-slate-400">

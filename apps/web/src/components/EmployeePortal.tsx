@@ -34,11 +34,22 @@ export function EmployeePortal({
   const [busy, setBusy] = useState(false);
   const [receipt, setReceipt] = useState<{ text: string; type: "success" | "error" } | null>(null);
   const [anchorDomain, setAnchorDomain] = useState("testanchor.stellar.org");
+  const [anchorAmount, setAnchorAmount] = useState("");
   const [anchorInfo, setAnchorInfo] = useState<{
     transferServerSep24?: string;
     webAuthEndpoint?: string;
+    withdrawAssets?: string[];
   } | null>(null);
   const [anchorJwt, setAnchorJwt] = useState("");
+  const [anchorTxId, setAnchorTxId] = useState<string | null>(null);
+  const [anchorTxDetails, setAnchorTxDetails] = useState<{
+    status: string;
+    amount_in?: string;
+    amount_out?: string;
+    withdraw_anchor_account?: string;
+    withdraw_memo?: string;
+  } | null>(null);
+  const [anchorBusy, setAnchorBusy] = useState(false);
   const [anchorStatus, setAnchorStatus] = useState<string | null>(null);
 
   useEffect(() => {
@@ -266,17 +277,23 @@ export function EmployeePortal({
         )}
       </div>
 
-      <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/50 p-5">
-        <div className="flex items-center justify-between">
+      <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/50 p-5 lg:col-span-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-semibold text-white">
-              SEP-24 Anchor Fiat Off-Ramp
+              Local Currency Off-Ramp (Automated SEP-10 + SEP-24)
             </h3>
             <p className="text-xs text-slate-400">
-              Discover a Stellar anchor&apos;s `stellar.toml` and launch an interactive fiat cash-out.
+              Sign in with your Stellar wallet via SEP-10 and launch an anchor&apos;s interactive fiat cash-out in one click.
             </p>
           </div>
+          {anchorInfo?.withdrawAssets && anchorInfo.withdrawAssets.length > 0 && (
+            <span className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] text-cyan-300">
+              Supported: {anchorInfo.withdrawAssets.join(", ")}
+            </span>
+          )}
         </div>
+
         <div className="flex flex-col gap-2 sm:flex-row">
           <input
             type="text"
@@ -285,29 +302,150 @@ export function EmployeePortal({
             placeholder="testanchor.stellar.org"
             className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
           />
+          <input
+            type="number"
+            min="1"
+            step="0.01"
+            value={anchorAmount}
+            onChange={(e) => setAnchorAmount(e.target.value)}
+            placeholder={`Amount (${tokenSymbol}, optional)`}
+            className="w-44 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+          />
           <button
             type="button"
+            disabled={anchorBusy}
             onClick={async () => {
+              setAnchorBusy(true);
               try {
                 setAnchorStatus(null);
-                const info = await api.discoverAnchorToml(anchorDomain);
-                setAnchorInfo(info);
+                const toml = await api.discoverAnchorToml(anchorDomain);
+                let withdrawAssets: string[] = [];
+                if (toml.transferServerSep24) {
+                  try {
+                    const sep24Info = await api.getAnchorSep24Info(anchorDomain);
+                    withdrawAssets = Object.entries(sep24Info.withdraw ?? {})
+                      .filter(([, v]) => v.enabled)
+                      .map(([k]) => k);
+                  } catch {
+                    // /info optional
+                  }
+                }
+                setAnchorInfo({ ...toml, withdrawAssets });
                 setAnchorStatus(
-                  info.transferServerSep24
-                    ? `Discovered SEP-24 server: ${info.transferServerSep24}`
+                  toml.transferServerSep24
+                    ? `Discovered SEP-24: ${toml.transferServerSep24}${toml.webAuthEndpoint ? ` · SEP-10: ${toml.webAuthEndpoint}` : ""}`
                     : "Anchor found, but no TRANSFER_SERVER_SEP0024 advertised.",
                 );
               } catch (err) {
                 setAnchorStatus(err instanceof Error ? err.message : "Anchor discovery failed");
+              } finally {
+                setAnchorBusy(false);
               }
             }}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
           >
             Discover Anchor
           </button>
+
+          <button
+            type="button"
+            disabled={anchorBusy || !wallet || wallet.source === "demo"}
+            onClick={async () => {
+              if (!wallet || wallet.source === "demo") return;
+              setAnchorBusy(true);
+              setAnchorStatus(null);
+              try {
+                const ch = await api.requestAnchorSep10Challenge({
+                  anchorDomain,
+                  account: wallet.address,
+                });
+                const signedXdr = await signSorobanTransaction(
+                  ch.transaction,
+                  ch.networkPassphrase,
+                  wallet.address,
+                  wallet.source,
+                );
+                const { token } = await api.exchangeAnchorSep10Token({
+                  anchorDomain,
+                  signedTransaction: signedXdr,
+                });
+                setAnchorJwt(token);
+                const res = await api.initiateSep24Withdraw({
+                  anchorDomain,
+                  assetCode: tokenSymbol,
+                  account: wallet.address,
+                  jwtToken: token,
+                  amount: anchorAmount.trim() || undefined,
+                });
+                setAnchorTxId(res.id);
+                setAnchorStatus(`Interactive off-ramp ready (id: ${res.id})`);
+                window.open(res.url, "_blank", "noopener,noreferrer");
+              } catch (err) {
+                setAnchorStatus(
+                  err instanceof Error ? err.message : "1-click SEP-10/SEP-24 off-ramp failed",
+                );
+              } finally {
+                setAnchorBusy(false);
+              }
+            }}
+            className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
+          >
+            Sign In &amp; Launch Off-Ramp
+          </button>
         </div>
-        {anchorInfo?.transferServerSep24 && (
-          <div className="flex flex-col gap-2 sm:flex-row">
+
+        {anchorTxId && anchorJwt && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
+            <div className="space-y-1">
+              <div className="font-mono text-slate-300">
+                Tx ID: {anchorTxId}
+                {anchorTxDetails ? ` · Status: ${anchorTxDetails.status}` : ""}
+              </div>
+              {anchorTxDetails && (
+                <div className="text-slate-400">
+                  {anchorTxDetails.amount_in ? `In: ${anchorTxDetails.amount_in} · ` : ""}
+                  {anchorTxDetails.amount_out ? `Out: ${anchorTxDetails.amount_out} · ` : ""}
+                  {anchorTxDetails.withdraw_anchor_account
+                    ? `Anchor: ${anchorTxDetails.withdraw_anchor_account}`
+                    : ""}
+                  {anchorTxDetails.withdraw_memo
+                    ? ` (memo: ${anchorTxDetails.withdraw_memo})`
+                    : ""}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={anchorBusy}
+              onClick={async () => {
+                setAnchorBusy(true);
+                try {
+                  const res = await api.getAnchorSep24Transaction({
+                    domain: anchorDomain,
+                    id: anchorTxId,
+                    jwtToken: anchorJwt,
+                  });
+                  setAnchorTxDetails(res.transaction);
+                } catch (err) {
+                  setAnchorStatus(
+                    err instanceof Error ? err.message : "Failed to refresh SEP-24 status",
+                  );
+                } finally {
+                  setAnchorBusy(false);
+                }
+              }}
+              className="rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+            >
+              Refresh Off-Ramp Status
+            </button>
+          </div>
+        )}
+
+        <details className="text-xs text-slate-400">
+          <summary className="cursor-pointer hover:text-slate-200">
+            Advanced: Manual Anchor JWT (for Demo Wallet)
+          </summary>
+          <div className="mt-2 flex flex-col gap-2 sm:flex-row">
             <input
               type="text"
               value={anchorJwt}
@@ -317,27 +455,33 @@ export function EmployeePortal({
             />
             <button
               type="button"
-              disabled={!anchorJwt.trim()}
+              disabled={!anchorJwt.trim() || anchorBusy}
               onClick={async () => {
+                setAnchorBusy(true);
                 try {
                   const res = await api.initiateSep24Withdraw({
                     anchorDomain,
                     assetCode: tokenSymbol,
                     account: wallet?.address ?? stream.employee_address,
                     jwtToken: anchorJwt.trim(),
+                    amount: anchorAmount.trim() || undefined,
                   });
+                  setAnchorTxId(res.id);
                   setAnchorStatus(`Interactive off-ramp ready (id: ${res.id}): ${res.url}`);
                   window.open(res.url, "_blank", "noopener,noreferrer");
                 } catch (err) {
                   setAnchorStatus(err instanceof Error ? err.message : "SEP-24 withdraw failed");
+                } finally {
+                  setAnchorBusy(false);
                 }
               }}
-              className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
+              className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-4 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40"
             >
-              Launch Off-Ramp
+              Launch with Manual JWT
             </button>
           </div>
-        )}
+        </details>
+
         {anchorStatus && (
           <p className="break-all text-xs text-slate-300">{anchorStatus}</p>
         )}
