@@ -4,7 +4,7 @@ import {
   TransactionBuilder,
   nativeToScVal,
   rpc,
-  type xdr,
+  xdr,
 } from "@stellar/stellar-sdk";
 
 export interface SorobanBaseParams {
@@ -104,6 +104,87 @@ export async function buildCreateStreamTx(
   });
 }
 
+export interface BatchStreamSpec {
+  employee: string;
+  ratePerSecond: string | bigint;
+  startTime: number;
+  endTime: number;
+  withholdingBps: number;
+  ewaCapBps: number;
+}
+
+export async function buildCreateStreamsBatchTx(
+  params: SorobanBaseParams & {
+    employer: string;
+    token: string;
+    specs: BatchStreamSpec[];
+  },
+): Promise<{ xdr: string }> {
+  // Soroban #[contracttype] structs encode as ScMap with alphabetically sorted symbol keys
+  const specsVec = xdr.ScVal.scvVec(
+    params.specs.map((spec) =>
+      xdr.ScVal.scvMap([
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("employee"),
+          val: new Address(spec.employee).toScVal(),
+        }),
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("end_time"),
+          val: nativeToScVal(BigInt(spec.endTime), { type: "u64" }),
+        }),
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("ewa_cap_bps"),
+          val: nativeToScVal(spec.ewaCapBps, { type: "u32" }),
+        }),
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("rate_per_second"),
+          val: nativeToScVal(BigInt(spec.ratePerSecond), { type: "i128" }),
+        }),
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("start_time"),
+          val: nativeToScVal(BigInt(spec.startTime), { type: "u64" }),
+        }),
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("withholding_bps"),
+          val: nativeToScVal(spec.withholdingBps, { type: "u32" }),
+        }),
+      ]),
+    ),
+  );
+
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    sourceAddress: params.employer,
+    contractId: params.treasuryContractId,
+    method: "create_streams_batch",
+    args: [
+      new Address(params.employer).toScVal(),
+      new Address(params.token).toScVal(),
+      specsVec,
+    ],
+  });
+}
+
+export async function buildReconcileStreamsBatchTx(
+  params: SorobanBaseParams & {
+    caller: string;
+    streamIds: Array<number | bigint>;
+  },
+): Promise<{ xdr: string }> {
+  const idsVec = xdr.ScVal.scvVec(
+    params.streamIds.map((id) => nativeToScVal(BigInt(id), { type: "u64" })),
+  );
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    sourceAddress: params.caller,
+    contractId: params.treasuryContractId,
+    method: "reconcile_streams_batch",
+    args: [idsVec],
+  });
+}
+
 export async function buildWithdrawEarnedTx(
   params: SorobanBaseParams & {
     employee: string;
@@ -184,6 +265,89 @@ export async function buildSetTokenAllowedTx(
     args: [
       new Address(params.token).toScVal(),
       nativeToScVal(params.allowed, { type: "bool" }),
+    ],
+  });
+}
+
+export async function buildSetYieldVaultTx(
+  params: SorobanBaseParams & {
+    admin: string;
+    token: string;
+    vault: string | null;
+  },
+): Promise<{ xdr: string }> {
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    sourceAddress: params.admin,
+    contractId: params.treasuryContractId,
+    method: "set_yield_vault",
+    args: [
+      new Address(params.token).toScVal(),
+      params.vault ? new Address(params.vault).toScVal() : xdr.ScVal.scvVoid(),
+    ],
+  });
+}
+
+export async function buildDeployToYieldTx(
+  params: SorobanBaseParams & {
+    employer: string;
+    token: string;
+    amount: string | bigint;
+  },
+): Promise<{ xdr: string }> {
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    sourceAddress: params.employer,
+    contractId: params.treasuryContractId,
+    method: "deploy_to_yield",
+    args: [
+      new Address(params.employer).toScVal(),
+      new Address(params.token).toScVal(),
+      nativeToScVal(BigInt(params.amount), { type: "i128" }),
+    ],
+  });
+}
+
+export async function buildRecallFromYieldTx(
+  params: SorobanBaseParams & {
+    employer: string;
+    token: string;
+    amount: string | bigint;
+  },
+): Promise<{ xdr: string }> {
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    sourceAddress: params.employer,
+    contractId: params.treasuryContractId,
+    method: "recall_from_yield",
+    args: [
+      new Address(params.employer).toScVal(),
+      new Address(params.token).toScVal(),
+      nativeToScVal(BigInt(params.amount), { type: "i128" }),
+    ],
+  });
+}
+
+export async function buildHarvestYieldTx(
+  params: SorobanBaseParams & {
+    employer: string;
+    token: string;
+    recipient: string;
+  },
+): Promise<{ xdr: string }> {
+  return prepareContractCall({
+    rpcUrl: params.rpcUrl,
+    networkPassphrase: params.networkPassphrase,
+    sourceAddress: params.employer,
+    contractId: params.treasuryContractId,
+    method: "harvest_yield",
+    args: [
+      new Address(params.employer).toScVal(),
+      new Address(params.token).toScVal(),
+      new Address(params.recipient).toScVal(),
     ],
   });
 }

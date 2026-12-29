@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  assertSafeAnchorDomain,
+  assertSafeHttpsUrl,
+  getSep24Info,
   initiateSep24Withdraw,
   initiateSep31Send,
   parseStellarToml,
+  requestAnchorSep10Challenge,
+  submitAnchorSep10Challenge,
 } from "../src/sep24.js";
 
 describe("SEP-24 / SEP-31 Anchor Client", () => {
@@ -63,5 +68,88 @@ describe("SEP-24 / SEP-31 Anchor Client", () => {
     });
     expect(sep31.id).toBe("sep31-tx-1");
     expect(sep31.stellar_account_id).toBe("GANCHORACCOUNT");
+  });
+
+  it("handles external anchor SEP-10 challenge/token exchange and SEP-24 /info", async () => {
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("/auth?account=GWORKER123")) {
+        return new Response(
+          JSON.stringify({
+            transaction: "AAAA_CHALLENGE_XDR",
+            network_passphrase: "Test SDF Network ; September 2015",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/auth") && init?.method === "POST") {
+        return new Response(JSON.stringify({ token: "anchor-jwt-123" }), {
+          status: 200,
+        });
+      }
+      if (url.endsWith("/sep24/info")) {
+        return new Response(
+          JSON.stringify({
+            withdraw: {
+              USDC: { enabled: true, min_amount: 10, max_amount: 10000 },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const challenge = await requestAnchorSep10Challenge({
+      webAuthEndpoint: "https://anchor.example/auth",
+      account: "GWORKER123",
+      homeDomain: "anchor.example",
+      fetchImpl: mockFetch,
+    });
+    expect(challenge.transaction).toBe("AAAA_CHALLENGE_XDR");
+
+    const { token } = await submitAnchorSep10Challenge({
+      webAuthEndpoint: "https://anchor.example/auth",
+      transaction: "AAAA_SIGNED_XDR",
+      fetchImpl: mockFetch,
+    });
+    expect(token).toBe("anchor-jwt-123");
+
+    const info = await getSep24Info({
+      transferServerUrl: "https://anchor.example/sep24",
+      fetchImpl: mockFetch,
+    });
+    expect(info.withdraw?.USDC?.enabled).toBe(true);
+  });
+
+  it("blocks SSRF anchor domains and non-HTTPS/private URLs", () => {
+    expect(assertSafeAnchorDomain("testanchor.stellar.org")).toBe("testanchor.stellar.org");
+    expect(assertSafeAnchorDomain("https://anchor.example/")).toBe("anchor.example");
+    expect(assertSafeHttpsUrl("https://anchor.example/sep24")).toBe(
+      "https://anchor.example/sep24",
+    );
+
+    for (const bad of [
+      "localhost",
+      "127.0.0.1",
+      "169.254.169.254",
+      "[::1]",
+      "anchor.internal",
+      "http://anchor.example",
+      "evil.com/path",
+    ]) {
+      expect(() => assertSafeAnchorDomain(bad)).toThrow();
+    }
+
+    for (const badUrl of [
+      "http://anchor.example/sep24",
+      "https://127.0.0.1/sep24",
+      "https://169.254.169.254/latest/meta-data",
+      "https://[::1]/sep24",
+      "https://localhost/sep24",
+      "https://user:pass@anchor.example/sep24",
+    ]) {
+      expect(() => assertSafeHttpsUrl(badUrl)).toThrow();
+    }
   });
 });

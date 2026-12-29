@@ -53,6 +53,82 @@ export interface Sep31SendResponse {
   stellar_memo?: string;
 }
 
+export interface Sep24InfoAsset {
+  enabled: boolean;
+  min_amount?: number;
+  max_amount?: number;
+  fee_fixed?: number;
+  fee_percent?: number;
+}
+
+export interface Sep24InfoResponse {
+  deposit?: Record<string, Sep24InfoAsset>;
+  withdraw?: Record<string, Sep24InfoAsset>;
+  fee?: { enabled?: boolean };
+  features?: { account_creation?: boolean; claimable_balances?: boolean };
+}
+
+export interface AnchorSep10ChallengeResponse {
+  transaction: string;
+  network_passphrase?: string;
+}
+
+function isDisallowedHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  if (!h || !h.includes(".")) return true;
+  if (
+    h === "localhost" ||
+    h.endsWith(".localhost") ||
+    h.endsWith(".local") ||
+    h.endsWith(".internal") ||
+    h.endsWith(".arpa")
+  ) {
+    return true;
+  }
+  // Reject IPv4 literals (including loopback 127.0.0.1, link-local 169.254.169.254, RFC1918)
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return true;
+  // Reject IPv6 literals
+  if (h.includes(":") || h.startsWith("[") || h.endsWith("]")) return true;
+  return false;
+}
+
+export function assertSafeAnchorDomain(homeDomain: string): string {
+  const raw = homeDomain.trim();
+  if (!raw) throw new Error("Anchor domain is required");
+  if (/^http:\/\//i.test(raw)) {
+    throw new Error("Insecure http:// anchor domain is not allowed; use HTTPS");
+  }
+  const domain = raw.replace(/^https:\/\//i, "").replace(/\/+$/, "");
+  if (
+    !domain ||
+    /[\s/@:?#\\]/.test(domain) ||
+    isDisallowedHostname(domain) ||
+    !/^[a-z0-9.-]+$/i.test(domain)
+  ) {
+    throw new Error(`Unsafe or invalid anchor domain: ${homeDomain}`);
+  }
+  return domain;
+}
+
+export function assertSafeHttpsUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid anchor URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error(`Anchor URL must use https://: ${rawUrl}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Anchor URL must not contain credentials");
+  }
+  if (isDisallowedHostname(parsed.hostname)) {
+    throw new Error(`Unsafe anchor hostname: ${parsed.hostname}`);
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+
 function parseTomlValue(raw: string): string {
   const trimmed = raw.trim();
   if (
@@ -87,7 +163,7 @@ export async function discoverStellarToml(
   homeDomain: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<StellarTomlInfo> {
-  const domain = homeDomain.replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  const domain = assertSafeAnchorDomain(homeDomain);
   const res = await fetchImpl(`https://${domain}/.well-known/stellar.toml`);
   if (!res.ok) {
     throw new Error(`Failed to fetch stellar.toml from ${domain}: ${res.status}`);
@@ -100,7 +176,7 @@ export async function initiateSep24Withdraw(
   params: Sep24WithdrawRequest,
 ): Promise<Sep24InteractiveResponse> {
   const fetchFn = params.fetchImpl ?? fetch;
-  const base = params.transferServerUrl.replace(/\/+$/, "");
+  const base = assertSafeHttpsUrl(params.transferServerUrl);
   const body = new URLSearchParams({
     asset_code: params.assetCode,
     account: params.account,
@@ -130,7 +206,7 @@ export async function getSep24Transaction(params: {
   fetchImpl?: typeof fetch;
 }): Promise<Sep24TransactionStatus> {
   const fetchFn = params.fetchImpl ?? fetch;
-  const base = params.transferServerUrl.replace(/\/+$/, "");
+  const base = assertSafeHttpsUrl(params.transferServerUrl);
   const res = await fetchFn(
     `${base}/transaction?id=${encodeURIComponent(params.id)}`,
     {
@@ -148,7 +224,7 @@ export async function initiateSep31Send(
   params: Sep31SendRequest,
 ): Promise<Sep31SendResponse> {
   const fetchFn = params.fetchImpl ?? fetch;
-  const base = params.directPaymentServer.replace(/\/+$/, "");
+  const base = assertSafeHttpsUrl(params.directPaymentServer);
   const res = await fetchFn(`${base}/transactions`, {
     method: "POST",
     headers: {
@@ -168,4 +244,58 @@ export async function initiateSep31Send(
     throw new Error(`SEP-31 send failed (${res.status}): ${errText}`);
   }
   return (await res.json()) as Sep31SendResponse;
+}
+
+export async function getSep24Info(params: {
+  transferServerUrl: string;
+  fetchImpl?: typeof fetch;
+}): Promise<Sep24InfoResponse> {
+  const fetchFn = params.fetchImpl ?? fetch;
+  const base = assertSafeHttpsUrl(params.transferServerUrl);
+  const res = await fetchFn(`${base}/info`);
+  if (!res.ok) {
+    throw new Error(`SEP-24 /info lookup failed (${res.status})`);
+  }
+  return (await res.json()) as Sep24InfoResponse;
+}
+
+export async function requestAnchorSep10Challenge(params: {
+  webAuthEndpoint: string;
+  account: string;
+  homeDomain?: string;
+  memo?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<AnchorSep10ChallengeResponse> {
+  const fetchFn = params.fetchImpl ?? fetch;
+  const base = assertSafeHttpsUrl(params.webAuthEndpoint);
+  const qs = new URLSearchParams({
+    account: params.account,
+    ...(params.homeDomain ? { home_domain: params.homeDomain } : {}),
+    ...(params.memo ? { memo: params.memo } : {}),
+  });
+  const res = await fetchFn(`${base}?${qs.toString()}`);
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Anchor SEP-10 challenge request failed (${res.status}): ${errText}`);
+  }
+  return (await res.json()) as AnchorSep10ChallengeResponse;
+}
+
+export async function submitAnchorSep10Challenge(params: {
+  webAuthEndpoint: string;
+  transaction: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{ token: string }> {
+  const fetchFn = params.fetchImpl ?? fetch;
+  const base = assertSafeHttpsUrl(params.webAuthEndpoint);
+  const res = await fetchFn(base, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ transaction: params.transaction }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Anchor SEP-10 token exchange failed (${res.status}): ${errText}`);
+  }
+  return (await res.json()) as { token: string };
 }
