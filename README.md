@@ -3,7 +3,7 @@
 **Earned Wage Access (EWA) & Continuous Global Payroll Streaming on Stellar / Soroban**
 
 [![Soroban SDK 28](https://img.shields.io/badge/Soroban%20SDK-28.0.0-06b6d4?style=flat-square)](https://developers.stellar.org/docs/build/smart-contracts)
-[![Stellar Testnet](https://img.shields.io/badge/Stellar-Testnet%20Live-10b981?style=flat-square)](https://lab.stellar.org/r/testnet/contract/CBZ4LLQ46UINCRHMDMFELW2LYXAS6TLW7IGU6TS3TSWQMZTGDJKVZ4BF)
+[![Stellar Testnet](https://img.shields.io/badge/Stellar-Testnet%20Live-10b981?style=flat-square)](https://lab.stellar.org/r/testnet/contract/CB6LQ7K47UHCICKZRYQVDUB6SCRLQB5FQEJKSPTQVRRA6IJ5FHCVIFFZ)
 [![Node.js >=22](https://img.shields.io/badge/Node.js-%E2%89%A522-339933?style=flat-square)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](#license)
 
@@ -47,14 +47,14 @@ Both contracts are deployed and initialized on **Stellar Testnet**:
 
 | Contract | Testnet Contract ID | Explorer |
 | :--- | :--- | :--- |
-| **`employer-registry`** | `CDCUC5GKP7SPNZL3AC6RH2XEGA5XZ7TL7N2XXAWCWBFDMU45BXK46UZS` | [Stellar Lab](https://lab.stellar.org/r/testnet/contract/CDCUC5GKP7SPNZL3AC6RH2XEGA5XZ7TL7N2XXAWCWBFDMU45BXK46UZS) |
-| **`payroll-treasury`** | `CBZ4LLQ46UINCRHMDMFELW2LYXAS6TLW7IGU6TS3TSWQMZTGDJKVZ4BF` | [Stellar Lab](https://lab.stellar.org/r/testnet/contract/CBZ4LLQ46UINCRHMDMFELW2LYXAS6TLW7IGU6TS3TSWQMZTGDJKVZ4BF) |
+| **`employer-registry`** | `CCTGD2NC4A6TQPFDUKR264XQSLR2OQ76D5TWGKCXV2BPXRT4KWQVXFQW` | [Stellar Lab](https://lab.stellar.org/r/testnet/contract/CCTGD2NC4A6TQPFDUKR264XQSLR2OQ76D5TWGKCXV2BPXRT4KWQVXFQW) |
+| **`payroll-treasury`** | `CB6LQ7K47UHCICKZRYQVDUB6SCRLQB5FQEJKSPTQVRRA6IJ5FHCVIFFZ` | [Stellar Lab](https://lab.stellar.org/r/testnet/contract/CB6LQ7K47UHCICKZRYQVDUB6SCRLQB5FQEJKSPTQVRRA6IJ5FHCVIFFZ) |
 | **Token (Native XLM SAC)** | `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` | — |
 
 Verify live on-chain config:
 ```bash
 stellar contract invoke \
-  --id CBZ4LLQ46UINCRHMDMFELW2LYXAS6TLW7IGU6TS3TSWQMZTGDJKVZ4BF \
+  --id CB6LQ7K47UHCICKZRYQVDUB6SCRLQB5FQEJKSPTQVRRA6IJ5FHCVIFFZ \
   --source alice \
   --network testnet \
   -- get_config
