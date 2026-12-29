@@ -8,16 +8,30 @@ import {
   type ComplianceExportRow,
 } from "@chronopay/sdk";
 import { buildSep10Challenge, verifySep10Challenge } from "@chronopay/sdk/sep10";
-import { discoverStellarToml, initiateSep24Withdraw } from "@chronopay/sdk/sep24";
+import {
+  assertSafeAnchorDomain,
+  discoverStellarToml,
+  getSep24Info,
+  getSep24Transaction,
+  initiateSep24Withdraw,
+  requestAnchorSep10Challenge,
+  submitAnchorSep10Challenge,
+} from "@chronopay/sdk/sep24";
 import {
   buildCancelStreamTx,
+  buildCreateStreamsBatchTx,
   buildCreateStreamTx,
+  buildDeployToYieldTx,
   buildFundTreasuryTx,
+  buildHarvestYieldTx,
+  buildRecallFromYieldTx,
+  buildReconcileStreamsBatchTx,
   buildReconcileStreamTx,
   buildRegisterEmployerTx,
   buildRemitTaxTx,
   buildSetEmployerStatusTx,
   buildSetTokenAllowedTx,
+  buildSetYieldVaultTx,
   buildUpdateEmployerTx,
   buildVerifyEmployerTx,
   buildWithdrawEarnedTx,
@@ -59,6 +73,67 @@ const FundSchema = z.object({
 const RemitTaxSchema = z.object({
   recipient: z.string().min(4),
   amountStroops: z.string().regex(/^\d+$/),
+});
+
+const HarvestYieldSchema = z.object({
+  recipient: z.string().min(4).optional(),
+});
+
+const PrepareSetYieldVaultSchema = z.object({
+  admin: z.string().min(4),
+  token: z.string().min(4).optional(),
+  vault: z.string().min(4).nullable(),
+});
+
+const PrepareDeployYieldSchema = z.object({
+  employer: z.string().min(4),
+  token: z.string().min(4).optional(),
+  amountStroops: z.string().regex(/^\d+$/),
+});
+
+const PrepareHarvestYieldSchema = z.object({
+  employer: z.string().min(4),
+  token: z.string().min(4).optional(),
+  recipient: z.string().min(4),
+});
+
+const AnchorSep10ChallengeSchema = z.object({
+  anchorDomain: z.string().min(3),
+  account: z.string().min(4),
+});
+
+const AnchorSep10TokenSchema = z.object({
+  anchorDomain: z.string().min(3),
+  signedTransaction: z.string().min(10),
+});
+
+const BatchReconcileSchema = z.object({
+  streamIds: z.array(z.number().int().positive()).min(1).max(50),
+  forceEnd: z.boolean().optional(),
+});
+
+const PrepareCreateStreamsBatchSchema = z.object({
+  employer: z.string().min(4),
+  token: z.string().min(4).optional(),
+  streams: z
+    .array(
+      z.object({
+        employee: z.string().min(4),
+        employeeName: z.string().min(2).max(80).optional(),
+        employeeCountry: z.string().min(2).max(10).optional(),
+        monthlyUsdc: z.number().positive().max(1_000_000),
+        periodDays: z.number().int().min(1).max(90).default(30),
+        withholdingBps: z.number().int().min(0).max(5000).default(1500),
+        ewaCapBps: z.number().int().min(100).max(10000).default(8000),
+      }),
+    )
+    .min(1)
+    .max(50),
+});
+
+const PrepareReconcileStreamsBatchSchema = z.object({
+  caller: z.string().min(4),
+  streamIds: z.array(z.number().int().positive()).min(1).max(50),
 });
 
 const CreateStreamSchema = z.object({
@@ -392,6 +467,7 @@ export function registerPayrollRoutes(
     }
 
     const employer = store.transaction(() => {
+      store.autoRecallIfNeeded(id, amount);
       const nextDeposited = (BigInt(existing.deposited) - amount).toString();
       store.db
         .prepare("UPDATE employers SET deposited = ? WHERE id = ?")
@@ -434,6 +510,7 @@ export function registerPayrollRoutes(
     }
 
     const employer = store.transaction(() => {
+      store.autoRecallIfNeeded(id, amount);
       const nextDeposited = (BigInt(existing.deposited) - amount).toString();
       const nextTax = (BigInt(existing.tax_withheld) - amount).toString();
       store.db
@@ -449,6 +526,108 @@ export function registerPayrollRoutes(
       return updated;
     });
     return { employer };
+  });
+
+  app.post("/api/employers/:id/yield/deploy", async (request, reply) => {
+    if (isLiveOnlyMode(config)) {
+      return reply.code(403).send({ error: "sandbox_mutations_disabled_in_live_mode" });
+    }
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    const id = Number((request.params as { id: string }).id);
+    const parsed = FundSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const amount = BigInt(parsed.data.amountStroops);
+    if (amount <= 0n) return reply.code(400).send({ error: "amount must be > 0" });
+
+    const existing = store.getEmployer(id);
+    if (!existing) return reply.code(404).send({ error: "Employer not found" });
+    if (authAddr && authAddr !== existing.owner) {
+      return reply.code(403).send({ error: "forbidden_employer_owner" });
+    }
+
+    try {
+      const employer = store.transaction(() => {
+        const updated = store.deployEmployerYield(id, amount);
+        indexer.recordLocalEvent("pay:ydep", {
+          employer: updated.owner,
+          amount: amount.toString(),
+          yield_principal: updated.yield_principal,
+        });
+        return updated;
+      });
+      return { employer };
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : "Yield deploy failed",
+      });
+    }
+  });
+
+  app.post("/api/employers/:id/yield/recall", async (request, reply) => {
+    if (isLiveOnlyMode(config)) {
+      return reply.code(403).send({ error: "sandbox_mutations_disabled_in_live_mode" });
+    }
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    const id = Number((request.params as { id: string }).id);
+    const parsed = FundSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    const amount = BigInt(parsed.data.amountStroops);
+    if (amount <= 0n) return reply.code(400).send({ error: "amount must be > 0" });
+
+    const existing = store.getEmployer(id);
+    if (!existing) return reply.code(404).send({ error: "Employer not found" });
+    if (authAddr && authAddr !== existing.owner) {
+      return reply.code(403).send({ error: "forbidden_employer_owner" });
+    }
+
+    try {
+      const employer = store.transaction(() => {
+        const updated = store.recallEmployerYield(id, amount);
+        indexer.recordLocalEvent("pay:yrec", {
+          employer: updated.owner,
+          amount: amount.toString(),
+          yield_principal: updated.yield_principal,
+        });
+        return updated;
+      });
+      return { employer };
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : "Yield recall failed",
+      });
+    }
+  });
+
+  app.post("/api/employers/:id/yield/harvest", async (request, reply) => {
+    if (isLiveOnlyMode(config)) {
+      return reply.code(403).send({ error: "sandbox_mutations_disabled_in_live_mode" });
+    }
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    const id = Number((request.params as { id: string }).id);
+    const parsed = HarvestYieldSchema.safeParse(request.body ?? {});
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+
+    const existing = store.getEmployer(id);
+    if (!existing) return reply.code(404).send({ error: "Employer not found" });
+    if (authAddr && authAddr !== existing.owner) {
+      return reply.code(403).send({ error: "forbidden_employer_owner" });
+    }
+
+    const res = store.transaction(() => {
+      const out = store.harvestEmployerYield(id);
+      if (BigInt(out.harvested) > 0n) {
+        indexer.recordLocalEvent("pay:yharv", {
+          employer: out.employer.owner,
+          recipient: parsed.data.recipient ?? out.employer.owner,
+          amount: out.harvested,
+        });
+      }
+      return out;
+    });
+    return res;
   });
 
   app.get("/api/streams", async () => {
@@ -601,6 +780,7 @@ export function registerPayrollRoutes(
         .prepare("UPDATE streams SET net_withdrawn = ? WHERE id = ?")
         .run(nextWithdrawn, stream.id);
 
+      store.autoRecallIfNeeded(stream.employer_id, draw);
       const emp = store.getEmployer(stream.employer_id)!;
       store.db
         .prepare("UPDATE employers SET deposited = ?, reserved = ? WHERE id = ?")
@@ -690,9 +870,12 @@ export function registerPayrollRoutes(
 
     const remainingReserved =
       BigInt(stream.total_allocation) - BigInt(stream.net_withdrawn);
-    const emp = store.getEmployer(stream.employer_id)!;
 
     store.transaction(() => {
+      if (remainingNet > 0n) {
+        store.autoRecallIfNeeded(stream.employer_id, remainingNet);
+      }
+      const emp = store.getEmployer(stream.employer_id)!;
       store.db
         .prepare(
           "UPDATE employers SET deposited = ?, reserved = ?, tax_withheld = ? WHERE id = ?",
@@ -742,6 +925,111 @@ export function registerPayrollRoutes(
     };
   });
 
+  app.post("/api/streams/batch-reconcile", async (request, reply) => {
+    if (isLiveOnlyMode(config)) {
+      return reply.code(403).send({ error: "sandbox_mutations_disabled_in_live_mode" });
+    }
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+
+    const parsed = BatchReconcileSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+
+    const now = Math.floor(Date.now() / 1000);
+    const reconciledIds: number[] = [];
+    let totalFinalNetPaid = 0n;
+
+    try {
+      store.transaction(() => {
+        for (const sid of parsed.data.streamIds) {
+          const stream = store.getStream(sid);
+          if (!stream) throw new Error(`Stream ${sid} not found`);
+          if (stream.status !== "Active") throw new Error(`Stream ${sid} is not active`);
+          if (authAddr && authAddr !== stream.employer_address && authAddr !== stream.employee_address) {
+            throw new Error(`forbidden_stream_participant:${sid}`);
+          }
+          if (!parsed.data.forceEnd && now < stream.end_time) {
+            throw new Error(`period_not_ended:${sid}`);
+          }
+
+          const evalTime = parsed.data.forceEnd ? Math.max(now, stream.end_time) : now;
+          const snap = calculateAccrual(
+            {
+              ratePerSecond: BigInt(stream.rate_per_second),
+              startTime: stream.start_time,
+              endTime: stream.end_time,
+              withholdingBps: stream.withholding_bps,
+              ewaCapBps: stream.ewa_cap_bps,
+              totalAllocation: BigInt(stream.total_allocation),
+              netWithdrawn: BigInt(stream.net_withdrawn),
+            },
+            evalTime,
+          );
+          const remainingNet =
+            snap.netAccrued > BigInt(stream.net_withdrawn)
+              ? snap.netAccrued - BigInt(stream.net_withdrawn)
+              : 0n;
+          const remainingReserved =
+            BigInt(stream.total_allocation) - BigInt(stream.net_withdrawn);
+
+          if (remainingNet > 0n) {
+            store.autoRecallIfNeeded(stream.employer_id, remainingNet);
+          }
+          const emp = store.getEmployer(stream.employer_id)!;
+          store.db
+            .prepare(
+              "UPDATE employers SET deposited = ?, reserved = ?, tax_withheld = ? WHERE id = ?",
+            )
+            .run(
+              (BigInt(emp.deposited) - remainingNet).toString(),
+              (BigInt(emp.reserved) - remainingReserved).toString(),
+              (BigInt(emp.tax_withheld) + snap.taxAccrued).toString(),
+              emp.id,
+            );
+          store.db
+            .prepare(
+              "UPDATE streams SET net_withdrawn = ?, tax_accounted = ?, status = 'Reconciled' WHERE id = ?",
+            )
+            .run(
+              (BigInt(stream.net_withdrawn) + remainingNet).toString(),
+              snap.taxAccrued.toString(),
+              stream.id,
+            );
+          store.db
+            .prepare(
+              `INSERT INTO reconciliations (stream_id, employee_address, final_net_paid, tax_withheld, status, created_at)
+               VALUES (?, ?, ?, ?, 'Reconciled', ?)`,
+            )
+            .run(
+              stream.id,
+              stream.employee_address,
+              remainingNet.toString(),
+              snap.taxAccrued.toString(),
+              now,
+            );
+          indexer.recordLocalEvent("pay:reconcile", {
+            streamId: stream.id,
+            employee: stream.employee_address,
+            finalNetPaid: remainingNet.toString(),
+            taxWithheld: snap.taxAccrued.toString(),
+          });
+
+          reconciledIds.push(sid);
+          totalFinalNetPaid += remainingNet;
+        }
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Batch reconcile failed";
+      const code = msg.startsWith("forbidden_") ? 403 : 400;
+      return reply.code(code).send({ error: msg });
+    }
+
+    return {
+      reconciledIds,
+      totalFinalNetPaidStroops: totalFinalNetPaid.toString(),
+    };
+  });
+
   app.post("/api/streams/:id/cancel", async (request, reply) => {
     if (isLiveOnlyMode(config)) {
       return reply.code(403).send({ error: "sandbox_mutations_disabled_in_live_mode" });
@@ -778,9 +1066,12 @@ export function registerPayrollRoutes(
         : 0n;
     const remainingReserved =
       BigInt(stream.total_allocation) - BigInt(stream.net_withdrawn);
-    const emp = store.getEmployer(stream.employer_id)!;
 
     store.transaction(() => {
+      if (finalNet > 0n) {
+        store.autoRecallIfNeeded(stream.employer_id, finalNet);
+      }
+      const emp = store.getEmployer(stream.employer_id)!;
       store.db
         .prepare(
           "UPDATE employers SET deposited = ?, reserved = ?, tax_withheld = ? WHERE id = ?",
@@ -1182,6 +1473,170 @@ export function registerPayrollRoutes(
     return { xdr, networkPassphrase: config.networkPassphrase };
   });
 
+  app.post("/api/tx/prepare-set-yield-vault", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    if (!config.payrollTreasuryContractId) {
+      return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareSetYieldVaultSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    if (authAddr && authAddr !== parsed.data.admin) {
+      return reply.code(403).send({ error: "forbidden_admin_mismatch" });
+    }
+    const token = parsed.data.token ?? config.tokenContractId;
+    if (!token) return reply.code(400).send({ error: "TOKEN_CONTRACT_ID not configured" });
+    const { xdr } = await buildSetYieldVaultTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      treasuryContractId: config.payrollTreasuryContractId,
+      admin: parsed.data.admin,
+      token,
+      vault: parsed.data.vault,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
+  app.post("/api/tx/prepare-deploy-yield", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    if (!config.payrollTreasuryContractId) {
+      return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareDeployYieldSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    if (authAddr && authAddr !== parsed.data.employer) {
+      return reply.code(403).send({ error: "forbidden_employer_mismatch" });
+    }
+    const token = parsed.data.token ?? config.tokenContractId;
+    if (!token) return reply.code(400).send({ error: "TOKEN_CONTRACT_ID not configured" });
+    const { xdr } = await buildDeployToYieldTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      treasuryContractId: config.payrollTreasuryContractId,
+      employer: parsed.data.employer,
+      token,
+      amount: parsed.data.amountStroops,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
+  app.post("/api/tx/prepare-recall-yield", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    if (!config.payrollTreasuryContractId) {
+      return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareDeployYieldSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    if (authAddr && authAddr !== parsed.data.employer) {
+      return reply.code(403).send({ error: "forbidden_employer_mismatch" });
+    }
+    const token = parsed.data.token ?? config.tokenContractId;
+    if (!token) return reply.code(400).send({ error: "TOKEN_CONTRACT_ID not configured" });
+    const { xdr } = await buildRecallFromYieldTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      treasuryContractId: config.payrollTreasuryContractId,
+      employer: parsed.data.employer,
+      token,
+      amount: parsed.data.amountStroops,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
+  app.post("/api/tx/prepare-harvest-yield", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    if (!config.payrollTreasuryContractId) {
+      return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareHarvestYieldSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    if (authAddr && authAddr !== parsed.data.employer) {
+      return reply.code(403).send({ error: "forbidden_employer_mismatch" });
+    }
+    const token = parsed.data.token ?? config.tokenContractId;
+    if (!token) return reply.code(400).send({ error: "TOKEN_CONTRACT_ID not configured" });
+    const { xdr } = await buildHarvestYieldTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      treasuryContractId: config.payrollTreasuryContractId,
+      employer: parsed.data.employer,
+      token,
+      recipient: parsed.data.recipient,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
+  app.post("/api/tx/prepare-create-streams-batch", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    if (!config.payrollTreasuryContractId) {
+      return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareCreateStreamsBatchSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    if (authAddr && authAddr !== parsed.data.employer) {
+      return reply.code(403).send({ error: "forbidden_employer_mismatch" });
+    }
+    const token = parsed.data.token ?? config.tokenContractId;
+    if (!token) return reply.code(400).send({ error: "TOKEN_CONTRACT_ID not configured" });
+
+    const now = Math.floor(Date.now() / 1000);
+    const specs = parsed.data.streams.map((s) => {
+      if (s.employeeName) {
+        store.savePendingStreamMetadata({
+          employerAddress: parsed.data.employer,
+          employeeAddress: s.employee,
+          employeeName: s.employeeName,
+          employeeCountry: s.employeeCountry ?? "GLOBAL",
+          withholdingBps: s.withholdingBps,
+          ewaCapBps: s.ewaCapBps,
+        });
+      }
+      return {
+        employee: s.employee,
+        ratePerSecond: monthlySalaryToRatePerSecond(s.monthlyUsdc).toString(),
+        startTime: now - 30,
+        endTime: now - 30 + s.periodDays * 86_400,
+        withholdingBps: s.withholdingBps,
+        ewaCapBps: s.ewaCapBps,
+      };
+    });
+
+    const { xdr } = await buildCreateStreamsBatchTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      treasuryContractId: config.payrollTreasuryContractId,
+      employer: parsed.data.employer,
+      token,
+      specs,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
+  app.post("/api/tx/prepare-reconcile-streams-batch", async (request, reply) => {
+    const authAddr = requireWalletAuth(request, reply, config);
+    if (reply.sent) return;
+    if (!config.payrollTreasuryContractId) {
+      return reply.code(400).send({ error: "PAYROLL_TREASURY_CONTRACT_ID not configured" });
+    }
+    const parsed = PrepareReconcileStreamsBatchSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    if (authAddr && authAddr !== parsed.data.caller) {
+      return reply.code(403).send({ error: "forbidden_caller_mismatch" });
+    }
+    const { xdr } = await buildReconcileStreamsBatchTx({
+      rpcUrl: config.sorobanRpcUrl,
+      networkPassphrase: config.networkPassphrase,
+      treasuryContractId: config.payrollTreasuryContractId,
+      caller: parsed.data.caller,
+      streamIds: parsed.data.streamIds,
+    });
+    return { xdr, networkPassphrase: config.networkPassphrase };
+  });
+
   app.post("/api/tx/submit", async (request, reply) => {
     requireWalletAuth(request, reply, config);
     if (reply.sent) return;
@@ -1296,8 +1751,16 @@ export function registerPayrollRoutes(
     if (!query.domain) {
       return reply.code(400).send({ error: "domain query parameter is required" });
     }
+    let safeDomain: string;
     try {
-      return await discoverStellarToml(query.domain);
+      safeDomain = assertSafeAnchorDomain(query.domain);
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : "Invalid anchor domain",
+      });
+    }
+    try {
+      return await discoverStellarToml(safeDomain);
     } catch (err) {
       return reply.code(502).send({
         error: err instanceof Error ? err.message : "Failed to discover anchor",
@@ -1310,8 +1773,16 @@ export function registerPayrollRoutes(
     if (reply.sent) return;
     const parsed = Sep24WithdrawSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    let safeDomain: string;
     try {
-      const toml = await discoverStellarToml(parsed.data.anchorDomain);
+      safeDomain = assertSafeAnchorDomain(parsed.data.anchorDomain);
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : "Invalid anchor domain",
+      });
+    }
+    try {
+      const toml = await discoverStellarToml(safeDomain);
       if (!toml.transferServerSep24) {
         return reply.code(400).send({ error: "Anchor does not advertise TRANSFER_SERVER_SEP0024" });
       }
@@ -1325,6 +1796,127 @@ export function registerPayrollRoutes(
     } catch (err) {
       return reply.code(502).send({
         error: err instanceof Error ? err.message : "SEP-24 withdraw initiation failed",
+      });
+    }
+  });
+
+  app.get("/api/anchors/sep24/info", async (request, reply) => {
+    const query = request.query as { domain?: string };
+    if (!query.domain) {
+      return reply.code(400).send({ error: "domain query parameter is required" });
+    }
+    let safeDomain: string;
+    try {
+      safeDomain = assertSafeAnchorDomain(query.domain);
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : "Invalid anchor domain",
+      });
+    }
+    try {
+      const toml = await discoverStellarToml(safeDomain);
+      if (!toml.transferServerSep24) {
+        return reply.code(400).send({ error: "Anchor does not advertise TRANSFER_SERVER_SEP0024" });
+      }
+      return await getSep24Info({ transferServerUrl: toml.transferServerSep24 });
+    } catch (err) {
+      return reply.code(502).send({
+        error: err instanceof Error ? err.message : "SEP-24 info lookup failed",
+      });
+    }
+  });
+
+  app.post("/api/anchors/sep10/challenge", async (request, reply) => {
+    const parsed = AnchorSep10ChallengeSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    let safeDomain: string;
+    try {
+      safeDomain = assertSafeAnchorDomain(parsed.data.anchorDomain);
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : "Invalid anchor domain",
+      });
+    }
+    try {
+      const toml = await discoverStellarToml(safeDomain);
+      if (!toml.webAuthEndpoint) {
+        return reply.code(400).send({ error: "Anchor does not advertise WEB_AUTH_ENDPOINT" });
+      }
+      const res = await requestAnchorSep10Challenge({
+        webAuthEndpoint: toml.webAuthEndpoint,
+        account: parsed.data.account,
+        homeDomain: toml.homeDomain,
+      });
+      return {
+        transaction: res.transaction,
+        networkPassphrase: res.network_passphrase ?? config.networkPassphrase,
+        webAuthEndpoint: toml.webAuthEndpoint,
+      };
+    } catch (err) {
+      return reply.code(502).send({
+        error: err instanceof Error ? err.message : "Anchor SEP-10 challenge failed",
+      });
+    }
+  });
+
+  app.post("/api/anchors/sep10/token", async (request, reply) => {
+    const parsed = AnchorSep10TokenSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: parsed.error.flatten() });
+    let safeDomain: string;
+    try {
+      safeDomain = assertSafeAnchorDomain(parsed.data.anchorDomain);
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : "Invalid anchor domain",
+      });
+    }
+    try {
+      const toml = await discoverStellarToml(safeDomain);
+      if (!toml.webAuthEndpoint) {
+        return reply.code(400).send({ error: "Anchor does not advertise WEB_AUTH_ENDPOINT" });
+      }
+      return await submitAnchorSep10Challenge({
+        webAuthEndpoint: toml.webAuthEndpoint,
+        transaction: parsed.data.signedTransaction,
+      });
+    } catch (err) {
+      return reply.code(502).send({
+        error: err instanceof Error ? err.message : "Anchor SEP-10 token exchange failed",
+      });
+    }
+  });
+
+  app.get("/api/anchors/sep24/transaction", async (request, reply) => {
+    const query = request.query as { domain?: string; id?: string };
+    const jwtToken = request.headers["x-anchor-token"];
+    if (!query.domain || !query.id) {
+      return reply.code(400).send({ error: "domain and id query parameters are required" });
+    }
+    if (typeof jwtToken !== "string" || !jwtToken.trim()) {
+      return reply.code(400).send({ error: "x-anchor-token header is required" });
+    }
+    let safeDomain: string;
+    try {
+      safeDomain = assertSafeAnchorDomain(query.domain);
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : "Invalid anchor domain",
+      });
+    }
+    try {
+      const toml = await discoverStellarToml(safeDomain);
+      if (!toml.transferServerSep24) {
+        return reply.code(400).send({ error: "Anchor does not advertise TRANSFER_SERVER_SEP0024" });
+      }
+      const transaction = await getSep24Transaction({
+        transferServerUrl: toml.transferServerSep24,
+        id: query.id,
+        jwtToken: jwtToken.trim(),
+      });
+      return { transaction };
+    } catch (err) {
+      return reply.code(502).send({
+        error: err instanceof Error ? err.message : "SEP-24 transaction lookup failed",
       });
     }
   });

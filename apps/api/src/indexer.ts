@@ -211,6 +211,24 @@ export function projectDecodedEvent(
         timestamp: ts,
       });
     }
+  } else if (kind === "ydep") {
+    store.projectYieldDeposited({
+      employer: String(topicId ?? p.employer ?? ""),
+      yieldPrincipal: String(p.yield_principal ?? p.yieldPrincipal ?? "0"),
+      timestamp: ts,
+    });
+  } else if (kind === "yrec") {
+    store.projectYieldRecalled({
+      employer: String(topicId ?? p.employer ?? ""),
+      yieldPrincipal: String(p.yield_principal ?? p.yieldPrincipal ?? "0"),
+      timestamp: ts,
+    });
+  } else if (kind === "yharv") {
+    store.projectYieldHarvested({
+      employer: String(topicId ?? p.employer ?? ""),
+      amount: String(p.amount ?? "0"),
+      timestamp: ts,
+    });
   }
 }
 
@@ -466,6 +484,7 @@ export class SorobanIndexer {
                 deposited: String(t.deposited ?? "0"),
                 reserved: String(t.reserved ?? "0"),
                 taxWithheld: String(t.tax_withheld ?? "0"),
+                yieldPrincipal: String(t.yield_principal ?? "0"),
                 timestamp: now,
               });
             } catch {

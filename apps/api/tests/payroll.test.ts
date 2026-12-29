@@ -538,4 +538,187 @@ describe("ChronoPay API & XDR Indexer", () => {
     }
     expect(got429).toBe(true);
   });
+
+  it("supports sandbox yield deploy, auto-recall on EWA draw, recall, harvest, and XDR yield event projection", async () => {
+    srv = await buildServer({ dbPath: ":memory:" });
+    const { app, store, indexer } = srv;
+
+    const empRes = await app.inject({ method: "GET", url: "/api/employers" });
+    const emp = empRes.json().employers[0];
+    const deposited = BigInt(emp.deposited);
+
+    // 1. Deploy 90% of treasury to yield
+    const deployAmt = (deposited * 9n) / 10n;
+    const depRes = await app.inject({
+      method: "POST",
+      url: `/api/employers/${emp.id}/yield/deploy`,
+      payload: { amountStroops: deployAmt.toString() },
+    });
+    expect(depRes.statusCode).toBe(200);
+    expect(depRes.json().employer.yield_principal).toBe(deployAmt.toString());
+
+    // 2. Harvest simulated yield
+    const harvRes = await app.inject({
+      method: "POST",
+      url: `/api/employers/${emp.id}/yield/harvest`,
+      payload: {},
+    });
+    expect(harvRes.statusCode).toBe(200);
+    expect(BigInt(harvRes.json().harvested)).toBeGreaterThan(0n);
+
+    // 3. Recall 10% of deployed yield
+    const recallAmt = deployAmt / 10n;
+    const recRes = await app.inject({
+      method: "POST",
+      url: `/api/employers/${emp.id}/yield/recall`,
+      payload: { amountStroops: recallAmt.toString() },
+    });
+    expect(recRes.statusCode).toBe(200);
+    expect(recRes.json().employer.yield_principal).toBe((deployAmt - recallAmt).toString());
+
+    // 4. EWA withdrawal exceeding liquid balance auto-recalls from yield_principal
+    const streamsRes = await app.inject({ method: "GET", url: "/api/streams" });
+    const stream = streamsRes.json().streams[0];
+    const beforeEmp = store.getEmployer(emp.id)!;
+    const liquidBefore = BigInt(beforeEmp.deposited) - BigInt(beforeEmp.yield_principal);
+    const drawAmt = BigInt(stream.accrual.withdrawableNet);
+    if (drawAmt > liquidBefore) {
+      const wRes = await app.inject({
+        method: "POST",
+        url: `/api/streams/${stream.id}/withdraw`,
+        payload: { requestedNetStroops: drawAmt.toString() },
+      });
+      expect(wRes.statusCode).toBe(200);
+      const afterEmp = store.getEmployer(emp.id)!;
+      expect(BigInt(afterEmp.yield_principal)).toBeLessThan(BigInt(beforeEmp.yield_principal));
+    }
+
+    // 5. Project pay:ydep, pay:yrec, pay:yharv XDR events
+    const sym = (s: string) => xdr.ScVal.scvSymbol(s).toXDR("base64");
+    const mapVal = (entries: Array<[string, xdr.ScVal]>) =>
+      xdr.ScVal.scvMap(
+        entries.map(
+          ([k, v]) => new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(k), val: v }),
+        ),
+      ).toXDR("base64");
+    const str = (s: string) => nativeToScVal(s, { type: "string" }).toXDR("base64");
+    const i128 = (n: bigint) => nativeToScVal(n, { type: "i128" }).toXDR("base64");
+
+    const inserted = indexer.ingestEvents([
+      {
+        id: "ev-ydep-1",
+        ledger: 201,
+        contractId: "C_YIELD_TEST",
+        topic: [sym("pay"), sym("ydep"), str(emp.owner)],
+        value: mapVal([
+          ["employer", nativeToScVal(emp.owner, { type: "string" })],
+          ["amount", nativeToScVal(500_000n, { type: "i128" })],
+          ["yield_principal", nativeToScVal(500_000n, { type: "i128" })],
+        ]),
+      },
+      {
+        id: "ev-yharv-1",
+        ledger: 202,
+        contractId: "C_YIELD_TEST",
+        topic: [sym("pay"), sym("yharv"), str(emp.owner)],
+        value: mapVal([
+          ["employer", nativeToScVal(emp.owner, { type: "string" })],
+          ["amount", nativeToScVal(25_000n, { type: "i128" })],
+        ]),
+      },
+    ]);
+    expect(inserted).toBe(2);
+    const updatedEmp = store.getEmployer(emp.id)!;
+    expect(updatedEmp.yield_principal).toBe("500000");
+    expect(BigInt(updatedEmp.yield_earned)).toBeGreaterThanOrEqual(25_000n);
+    void i128;
+
+    // 6. Anchor SEP-10/SEP-24 proxy route input validation
+    const badInfo = await app.inject({ method: "GET", url: "/api/anchors/sep24/info" });
+    expect(badInfo.statusCode).toBe(400);
+
+    const badChallenge = await app.inject({
+      method: "POST",
+      url: "/api/anchors/sep10/challenge",
+      payload: { anchorDomain: "x" },
+    });
+    expect(badChallenge.statusCode).toBe(400);
+
+    const badTx = await app.inject({
+      method: "GET",
+      url: "/api/anchors/sep24/transaction?domain=testanchor.stellar.org&id=123",
+    });
+    expect(badTx.statusCode).toBe(400);
+  });
+
+  it("enforces SSRF protection on anchor routes and supports batch reconciliation", async () => {
+    srv = await buildServer({ dbPath: ":memory:" });
+    const { app } = srv;
+
+    // 1. SSRF payloads rejected with 400
+    for (const domain of ["127.0.0.1", "169.254.169.254", "localhost", "http://evil.local"]) {
+      const tomlRes = await app.inject({
+        method: "GET",
+        url: `/api/anchors/toml?domain=${encodeURIComponent(domain)}`,
+      });
+      expect(tomlRes.statusCode).toBe(400);
+
+      const infoRes = await app.inject({
+        method: "GET",
+        url: `/api/anchors/sep24/info?domain=${encodeURIComponent(domain)}`,
+      });
+      expect(infoRes.statusCode).toBe(400);
+
+      const chRes = await app.inject({
+        method: "POST",
+        url: "/api/anchors/sep10/challenge",
+        payload: { anchorDomain: domain, account: Keypair.random().publicKey() },
+      });
+      expect(chRes.statusCode).toBe(400);
+    }
+
+    // 2. Sandbox batch-reconcile reconciles multiple active streams in one call
+    const listRes = await app.inject({ method: "GET", url: "/api/streams" });
+    const activeIds = listRes
+      .json()
+      .streams.filter((s: { status: string }) => s.status === "Active")
+      .map((s: { id: number }) => s.id);
+    expect(activeIds.length).toBeGreaterThanOrEqual(2);
+
+    const batchRes = await app.inject({
+      method: "POST",
+      url: "/api/streams/batch-reconcile",
+      payload: { streamIds: activeIds, forceEnd: true },
+    });
+    expect(batchRes.statusCode).toBe(200);
+    expect(batchRes.json().reconciledIds).toEqual(activeIds);
+    expect(BigInt(batchRes.json().totalFinalNetPaidStroops)).toBeGreaterThan(0n);
+
+    const empRes = await app.inject({ method: "GET", url: "/api/employers" });
+    expect(empRes.json().employers[0].reserved).toBe("0");
+    expect(BigInt(empRes.json().employers[0].tax_withheld)).toBeGreaterThan(0n);
+  });
+
+  it("validates batch Soroban prepare endpoints", async () => {
+    srv = await buildServer({
+      dbPath: ":memory:",
+      payrollTreasuryContractId: "CBKJ6MTSSLPUWK5LGJDEJOYSA7U5U4HJLCEEZAXI323VTXDZLSC3HUP5",
+    });
+    const { app } = srv;
+    const emp = Keypair.random().publicKey();
+
+    const emptyCreate = await app.inject({
+      method: "POST",
+      url: "/api/tx/prepare-create-streams-batch",
+      payload: { employer: emp, streams: [] },
+    });
+    expect(emptyCreate.statusCode).toBe(400);
+
+    const emptyRec = await app.inject({
+      method: "POST",
+      url: "/api/tx/prepare-reconcile-streams-batch",
+      payload: { caller: emp, streamIds: [] },
+    });
+    expect(emptyRec.statusCode).toBe(400);
+  });
 });

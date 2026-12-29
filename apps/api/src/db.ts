@@ -10,6 +10,9 @@ export interface EmployerRow {
   deposited: string;
   reserved: string;
   tax_withheld: string;
+  yield_principal: string;
+  yield_earned: string;
+  yield_updated_at: number;
   active: number;
   created_at: number;
 }
@@ -242,6 +245,15 @@ export class PayrollStore {
     applyColumn(
       "ALTER TABLE streams ADD COLUMN token_address TEXT NOT NULL DEFAULT ''",
     );
+    applyColumn(
+      "ALTER TABLE employers ADD COLUMN yield_principal TEXT NOT NULL DEFAULT '0'",
+    );
+    applyColumn(
+      "ALTER TABLE employers ADD COLUMN yield_earned TEXT NOT NULL DEFAULT '0'",
+    );
+    applyColumn(
+      "ALTER TABLE employers ADD COLUMN yield_updated_at INTEGER NOT NULL DEFAULT 0",
+    );
 
     const now = Math.floor(Date.now() / 1000);
     this.db
@@ -254,6 +266,11 @@ export class PayrollStore {
         "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
       )
       .run(2, "v2_kyb_multitoken_idempotency", now);
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+      )
+      .run(3, "v3_yield_treasury_columns", now);
   }
 
   getSchemaVersion(): number {
@@ -672,6 +689,122 @@ export class PayrollStore {
       );
   }
 
+  projectYieldDeposited(input: {
+    employer: string;
+    yieldPrincipal: string;
+    timestamp: number;
+  }): void {
+    const emp = this.ensureEmployerByOwner(input.employer, input.timestamp);
+    this.db
+      .prepare(
+        "UPDATE employers SET yield_principal = ?, yield_updated_at = ? WHERE id = ?",
+      )
+      .run(input.yieldPrincipal, input.timestamp, emp.id);
+  }
+
+  projectYieldRecalled(input: {
+    employer: string;
+    yieldPrincipal: string;
+    timestamp: number;
+  }): void {
+    const emp = this.ensureEmployerByOwner(input.employer, input.timestamp);
+    this.db
+      .prepare(
+        "UPDATE employers SET yield_principal = ?, yield_updated_at = ? WHERE id = ?",
+      )
+      .run(input.yieldPrincipal, input.timestamp, emp.id);
+  }
+
+  projectYieldHarvested(input: {
+    employer: string;
+    amount: string;
+    timestamp: number;
+  }): void {
+    const emp = this.ensureEmployerByOwner(input.employer, input.timestamp);
+    const nextEarned = (
+      BigInt(emp.yield_earned ?? "0") + BigInt(input.amount)
+    ).toString();
+    this.db
+      .prepare(
+        "UPDATE employers SET yield_earned = ?, yield_updated_at = ? WHERE id = ?",
+      )
+      .run(nextEarned, input.timestamp, emp.id);
+  }
+
+  autoRecallIfNeeded(employerId: number, needed: bigint): bigint {
+    const emp = this.getEmployer(employerId);
+    if (!emp) return 0n;
+    const deposited = BigInt(emp.deposited);
+    const principal = BigInt(emp.yield_principal ?? "0");
+    const liquid = deposited - principal;
+    if (needed <= liquid || principal <= 0n) return principal;
+    const shortfall = needed - liquid;
+    const recalled = shortfall > principal ? principal : shortfall;
+    const nextPrincipal = principal - recalled;
+    this.db
+      .prepare(
+        "UPDATE employers SET yield_principal = ?, yield_updated_at = ? WHERE id = ?",
+      )
+      .run(nextPrincipal.toString(), Math.floor(Date.now() / 1000), employerId);
+    return nextPrincipal;
+  }
+
+  deployEmployerYield(id: number, amount: bigint): EmployerRow {
+    const emp = this.getEmployer(id);
+    if (!emp) throw new Error("Employer not found");
+    const liquid = BigInt(emp.deposited) - BigInt(emp.yield_principal ?? "0");
+    if (amount > liquid) {
+      throw new Error("Insufficient liquid balance to deploy to yield");
+    }
+    const nextPrincipal = (BigInt(emp.yield_principal ?? "0") + amount).toString();
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare(
+        "UPDATE employers SET yield_principal = ?, yield_updated_at = ? WHERE id = ?",
+      )
+      .run(nextPrincipal, now, id);
+    return this.getEmployer(id)!;
+  }
+
+  recallEmployerYield(id: number, amount: bigint): EmployerRow {
+    const emp = this.getEmployer(id);
+    if (!emp) throw new Error("Employer not found");
+    const principal = BigInt(emp.yield_principal ?? "0");
+    if (amount > principal) {
+      throw new Error("Insufficient yield principal to recall");
+    }
+    const nextPrincipal = (principal - amount).toString();
+    const now = Math.floor(Date.now() / 1000);
+    this.db
+      .prepare(
+        "UPDATE employers SET yield_principal = ?, yield_updated_at = ? WHERE id = ?",
+      )
+      .run(nextPrincipal, now, id);
+    return this.getEmployer(id)!;
+  }
+
+  harvestEmployerYield(id: number): { employer: EmployerRow; harvested: string } {
+    const emp = this.getEmployer(id);
+    if (!emp) throw new Error("Employer not found");
+    const principal = BigInt(emp.yield_principal ?? "0");
+    if (principal <= 0n) {
+      return { employer: emp, harvested: "0" };
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const elapsed = BigInt(Math.max(1, now - (emp.yield_updated_at || now - 86_400)));
+    // Simulated 5.5% APY; ensure at least 0.01% demo yield if elapsed is small
+    const apyYield = (principal * 550n * elapsed) / (10_000n * 31_536_000n);
+    const minDemoYield = principal / 10_000n;
+    const harvested = apyYield > minDemoYield ? apyYield : minDemoYield;
+    const nextEarned = (BigInt(emp.yield_earned ?? "0") + harvested).toString();
+    this.db
+      .prepare(
+        "UPDATE employers SET yield_earned = ?, yield_updated_at = ? WHERE id = ?",
+      )
+      .run(nextEarned, now, id);
+    return { employer: this.getEmployer(id)!, harvested: harvested.toString() };
+  }
+
   projectStreamCreated(input: {
     streamId: number;
     employer: string;
@@ -732,14 +865,29 @@ export class PayrollStore {
     deposited: string;
     reserved: string;
     taxWithheld: string;
+    yieldPrincipal?: string;
     timestamp: number;
   }): EmployerRow {
     const emp = this.ensureEmployerByOwner(input.employer, input.timestamp);
-    this.db
-      .prepare(
-        "UPDATE employers SET deposited = ?, reserved = ?, tax_withheld = ? WHERE id = ?",
-      )
-      .run(input.deposited, input.reserved, input.taxWithheld, emp.id);
+    if (input.yieldPrincipal !== undefined) {
+      this.db
+        .prepare(
+          "UPDATE employers SET deposited = ?, reserved = ?, tax_withheld = ?, yield_principal = ? WHERE id = ?",
+        )
+        .run(
+          input.deposited,
+          input.reserved,
+          input.taxWithheld,
+          input.yieldPrincipal,
+          emp.id,
+        );
+    } else {
+      this.db
+        .prepare(
+          "UPDATE employers SET deposited = ?, reserved = ?, tax_withheld = ? WHERE id = ?",
+        )
+        .run(input.deposited, input.reserved, input.taxWithheld, emp.id);
+    }
     return this.getEmployer(emp.id)!;
   }
 
