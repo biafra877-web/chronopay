@@ -479,10 +479,7 @@ impl PayrollTreasuryContract {
         Ok(created_ids)
     }
 
-    pub fn reconcile_streams_batch(
-        env: Env,
-        stream_ids: Vec<u64>,
-    ) -> Result<i128, PayrollError> {
+    pub fn reconcile_streams_batch(env: Env, stream_ids: Vec<u64>) -> Result<i128, PayrollError> {
         let len = stream_ids.len();
         if len == 0 {
             return Err(PayrollError::EmptyBatch);
@@ -951,8 +948,7 @@ impl PayrollTreasuryContract {
             Some(v) if total_principal > 0 && treasury.yield_principal > 0 => {
                 let vault_bal = vault_balance(&env, v, &token);
                 if vault_bal > total_principal {
-                    (vault_bal - total_principal)
-                        .saturating_mul(treasury.yield_principal)
+                    (vault_bal - total_principal).saturating_mul(treasury.yield_principal)
                         / total_principal
                 } else {
                     0

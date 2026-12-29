@@ -58,10 +58,7 @@ impl MockYieldVault {
     }
 
     pub fn balance(env: Env, owner: Address, token: Address) -> i128 {
-        env.storage()
-            .persistent()
-            .get(&(owner, token))
-            .unwrap_or(0)
+        env.storage().persistent().get(&(owner, token)).unwrap_or(0)
     }
 
     pub fn accrue_yield(env: Env, owner: Address, token: Address, yield_amount: i128) {
@@ -548,8 +545,12 @@ fn test_yield_vault_deploy_auto_recall_and_harvest() {
     let vault_id = h.env.register(MockYieldVault, ());
     let vault_client = MockYieldVaultClient::new(&h.env, &vault_id);
 
-    h.client.set_yield_vault(&h.token_addr, &Some(vault_id.clone()));
-    assert_eq!(h.client.get_yield_vault(&h.token_addr), Some(vault_id.clone()));
+    h.client
+        .set_yield_vault(&h.token_addr, &Some(vault_id.clone()));
+    assert_eq!(
+        h.client.get_yield_vault(&h.token_addr),
+        Some(vault_id.clone())
+    );
 
     h.client
         .fund_treasury(&h.employer, &h.token_addr, &1_000_000);
@@ -632,7 +633,8 @@ fn test_randomized_yield_solvency_invariant() {
     let vault_id = h.env.register(MockYieldVault, ());
     let vault_client = MockYieldVaultClient::new(&h.env, &vault_id);
     let asset_admin = token::StellarAssetClient::new(&h.env, &h.token_addr);
-    h.client.set_yield_vault(&h.token_addr, &Some(vault_id.clone()));
+    h.client
+        .set_yield_vault(&h.token_addr, &Some(vault_id.clone()));
 
     let contract_addr = h.client.address.clone();
     let yield_recipient = Address::generate(&h.env);
@@ -663,14 +665,19 @@ fn test_randomized_yield_solvency_invariant() {
                 let liquid = t.deposited - t.yield_principal;
                 if liquid > 20_000 {
                     let amt = ((next_rand(&mut seed) % (liquid as u64 / 2)) + 1_000) as i128;
-                    let _ = h.client.try_deploy_to_yield(&h.employer, &h.token_addr, &amt);
+                    let _ = h
+                        .client
+                        .try_deploy_to_yield(&h.employer, &h.token_addr, &amt);
                 }
             }
             1 => {
                 let t = h.client.get_treasury(&h.employer, &h.token_addr);
                 if t.yield_principal > 10_000 {
-                    let amt = ((next_rand(&mut seed) % (t.yield_principal as u64 / 2)) + 1_000) as i128;
-                    let _ = h.client.try_recall_from_yield(&h.employer, &h.token_addr, &amt);
+                    let amt =
+                        ((next_rand(&mut seed) % (t.yield_principal as u64 / 2)) + 1_000) as i128;
+                    let _ = h
+                        .client
+                        .try_recall_from_yield(&h.employer, &h.token_addr, &amt);
                 }
             }
             2 => {
@@ -679,7 +686,9 @@ fn test_randomized_yield_solvency_invariant() {
                     let y = ((next_rand(&mut seed) % 5_000) + 100) as i128;
                     asset_admin.mint(&vault_id, &y);
                     vault_client.accrue_yield(&contract_addr, &h.token_addr, &y);
-                    let _ = h.client.try_harvest_yield(&h.employer, &h.token_addr, &yield_recipient);
+                    let _ =
+                        h.client
+                            .try_harvest_yield(&h.employer, &h.token_addr, &yield_recipient);
                 }
             }
             3 if stream_count < stream_ids.len() => {
